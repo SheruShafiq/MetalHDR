@@ -1,0 +1,213 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>MetalHDR Player</title>
+<style>
+  :root { color-scheme: dark; --fg: #f2f2f2; --dim: rgba(242,242,242,.62); --accent: #ffb340; --bad: #ff7a6b; --good: #8fd98f;
+          --panel: rgba(18,18,18,.94); --line: rgba(255,255,255,.12); }
+  html, body { margin: 0; height: 100%; background: #000; color: var(--fg); font: 13px system-ui, -apple-system, sans-serif; overflow: hidden; }
+  /* overflow: hidden clips the HDR canvas when the picture overflows (Fill / crop). */
+  #stage { position: fixed; inset: 0; background: #000; overflow: hidden; }
+  #stage.idle { cursor: none; }
+  video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
+  button { font: inherit; color: inherit; }
+  [hidden] { display: none !important; }
+
+  /* Subtitles: drawn above the HDR canvas (the <video>'s own captions would be hidden under it). */
+  #subs { --sub-scale: 1; position: absolute; inset: 0; pointer-events: none; font-size: calc(clamp(16px, 3.6vh, 44px) * var(--sub-scale)); line-height: 1.25; }
+  #subs .top, #subs .bottom { position: absolute; left: 0; right: 0; display: flex; flex-direction: column; align-items: center; gap: 4px; text-align: center; }
+  #subs .top { top: 6%; }
+  #subs .bottom { bottom: 9%; transition: bottom .2s; }
+  #stage:not(.idle) #subs .bottom { bottom: calc(9% + 66px); }
+  #subs .top div, #subs .bottom div { padding: .08em .35em; background: rgba(0,0,0,.55); border-radius: 4px;
+              white-space: pre-line; max-width: 80%; text-shadow: 0 1px 2px #000; }
+
+  #top, #controls { position: absolute; left: 0; right: 0; transition: opacity .25s; }
+  #stage.idle #top, #stage.idle #controls { opacity: 0; }
+  #top { top: 0; padding: 12px 16px 28px; background: linear-gradient(rgba(0,0,0,.6), transparent); display: flex; gap: 16px;
+         white-space: nowrap; font-weight: 500; pointer-events: none; }
+  #title { overflow: hidden; text-overflow: ellipsis; flex: 1; }
+  #chapter { color: var(--dim); overflow: hidden; text-overflow: ellipsis; max-width: 40%; }
+  #controls { bottom: 0; padding: 22px 12px 8px; background: linear-gradient(transparent, rgba(0,0,0,.75)); }
+  #controls .row { display: flex; align-items: center; gap: 4px; }
+  #controls .spacer { flex: 1; }
+  #controls button { background: none; border: 0; padding: 4px; border-radius: 6px; cursor: pointer;
+                     display: grid; place-items: center; font: 600 11px system-ui, sans-serif; min-width: 30px; height: 30px; }
+  #controls button:hover { background: rgba(255,255,255,.12); }
+  #controls button.on { color: var(--accent); }
+  #controls button.off { opacity: .45; }
+  #controls svg { width: 22px; height: 22px; fill: currentColor; }
+  #time { font-variant-numeric: tabular-nums; color: var(--dim); min-width: 100px; text-align: center; cursor: pointer; user-select: none; }
+  #volpct { font-variant-numeric: tabular-nums; color: var(--dim); min-width: 38px; font-size: 11px; }
+  #volpct.boost { color: var(--accent); }
+  input[type=range] { accent-color: var(--accent); }
+  #vol { width: 90px; }
+  select { background: rgba(255,255,255,.1); color: var(--fg); border: 0; border-radius: 6px; padding: 4px; font: inherit; }
+
+  /* Seek bar: chapters, A-B loop, hover thumbnail. */
+  #seek { position: relative; height: 18px; margin: 0 4px 2px; cursor: pointer; touch-action: none; }
+  #seek .rail { position: absolute; left: 0; right: 0; top: 7px; height: 4px; background: rgba(255,255,255,.22); border-radius: 2px; transition: top .1s, height .1s; }
+  #seek:hover .rail { top: 6px; height: 6px; }
+  #seek .played { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: var(--accent); border-radius: 2px; }
+  #seek .ab { position: absolute; top: -2px; bottom: -2px; background: rgba(120,190,255,.45); border-radius: 2px; }
+  #seek .marks i { position: absolute; top: 5px; width: 3px; height: 8px; margin-left: -1px; background: rgba(0,0,0,.85); border-left: 1px solid rgba(255,255,255,.7); }
+  #seek .knob { position: absolute; top: 3px; width: 12px; height: 12px; margin-left: -6px; border-radius: 50%; background: var(--fg); opacity: 0; transition: opacity .1s; pointer-events: none; }
+  #seek:hover .knob { opacity: 1; }
+  #preview { position: absolute; bottom: 24px; transform: translateX(-50%); padding: 3px; background: var(--panel); border-radius: 8px;
+             text-align: center; pointer-events: none; box-shadow: 0 2px 12px rgba(0,0,0,.6); }
+  #preview canvas { display: block; width: 192px; height: 108px; border-radius: 5px; background: #000; }
+  #preview.nothumb canvas { display: none; }
+  #preview .ptime { font: 600 12px system-ui; font-variant-numeric: tabular-nums; padding: 3px 4px 1px; }
+  #preview .pchap { color: var(--dim); font-size: 11px; max-width: 192px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 4px 2px; }
+  #preview .pchap:empty { display: none; }
+
+  /* Start screen */
+  #drop { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; cursor: pointer; overflow: auto; }
+  #drop .box { padding: 32px 48px; border: 2px dashed rgba(255,255,255,.25); border-radius: 18px; max-width: 640px; cursor: default; }
+  #drop h1 { font-size: 22px; font-weight: 600; margin: 0 0 14px; }
+  #drop p { color: var(--dim); margin: 4px 0; line-height: 1.5; }
+  #drop .actions { display: flex; gap: 10px; justify-content: center; margin: 0 0 12px; }
+  #drop .actions button { background: rgba(255,255,255,.1); border: 0; border-radius: 8px; padding: 9px 16px; cursor: pointer; font-weight: 600; }
+  #drop .actions button:hover { background: rgba(255,255,255,.18); }
+  #stage.dragging #drop { display: grid !important; background: rgba(0,0,0,.6); }
+  #stage.dragging #drop .box { border-color: var(--accent); }
+  #recent { text-align: left; margin-top: 18px; }
+  #recent h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--dim); margin: 0 0 6px; }
+  #recent ul { list-style: none; margin: 0; padding: 0; }
+  #recent li { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 8px; cursor: pointer; }
+  #recent li:hover { background: rgba(255,255,255,.08); }
+  #recent .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #recent .meta { color: var(--dim); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  #recent .bar { width: 48px; height: 3px; background: rgba(255,255,255,.2); border-radius: 2px; overflow: hidden; }
+  #recent .bar i { display: block; height: 100%; background: var(--accent); }
+  #recent .x { background: none; border: 0; color: var(--dim); cursor: pointer; padding: 0 4px; font-size: 15px; }
+  kbd { font: 11px ui-monospace, monospace; border: 1px solid rgba(255,255,255,.3); border-radius: 4px; padding: 0 4px; }
+
+  #msg { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); max-width: 70%; padding: 12px 18px;
+         background: rgba(20,20,20,.9); border-radius: 10px; text-align: center; line-height: 1.5; pointer-events: none;
+         transition: opacity .3s; }
+  #msg:empty { opacity: 0; }
+  #msg.warn { top: 64px; transform: translateX(-50%); border: 1px solid rgba(255,179,64,.5); }
+  #msg.error { border: 1px solid rgba(255,122,107,.6); }
+  #osd { position: absolute; top: 44px; right: 16px; padding: 6px 12px; background: rgba(20,20,20,.85); border-radius: 8px;
+         font-weight: 600; font-variant-numeric: tabular-nums; pointer-events: none; opacity: 0; transition: opacity .2s; }
+  #osd.show { opacity: 1; }
+  /* Messages stay readable over an open menu or panel. */
+  #msg, #osd { z-index: 2; }
+
+  /* Menus, side panel, help */
+  #menu { position: absolute; bottom: 76px; right: 12px; min-width: 240px; max-width: 360px; max-height: calc(100% - 140px); overflow: auto;
+          background: var(--panel); border-radius: 10px; padding: 6px; box-shadow: 0 4px 24px rgba(0,0,0,.6); }
+  #menu .head { color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; padding: 8px 10px 4px; }
+  #menu .item { display: flex; gap: 8px; width: 100%; align-items: flex-start; text-align: left; background: none; border: 0; padding: 6px 10px; border-radius: 6px; cursor: pointer; }
+  #menu .item:hover:not(:disabled) { background: rgba(255,255,255,.1); }
+  #menu .item:disabled { cursor: default; opacity: .5; }
+  #menu .check { width: 14px; flex: none; color: var(--accent); }
+  #menu .sub { display: block; color: var(--dim); font-size: 11px; margin-top: 1px; }
+  #menu .step { display: flex; align-items: center; gap: 6px; padding: 4px 10px; }
+  #menu .step .lbl { flex: 1; }
+  #menu .step .val { min-width: 64px; text-align: center; font-variant-numeric: tabular-nums; }
+  #menu .step button { background: rgba(255,255,255,.1); border: 0; border-radius: 6px; width: 26px; height: 24px; cursor: pointer; }
+  #menu .step button:hover { background: rgba(255,255,255,.2); }
+  #menu .note { color: var(--dim); font-size: 11px; padding: 4px 10px 6px; line-height: 1.4; }
+  #menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 6px; }
+
+  #side { position: absolute; top: 44px; right: 12px; bottom: 80px; width: min(380px, calc(100% - 24px)); background: var(--panel);
+          border-radius: 10px; display: flex; flex-direction: column; box-shadow: 0 4px 24px rgba(0,0,0,.6); }
+  #side header { display: flex; align-items: center; padding: 10px 12px; border-bottom: 1px solid var(--line); font-weight: 600; }
+  #side header span { flex: 1; }
+  #side header button { background: none; border: 0; cursor: pointer; font-size: 16px; color: var(--dim); }
+  #side-body { overflow: auto; padding: 4px 12px 12px; }
+  #side section { margin-top: 10px; }
+  #side h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--accent); margin: 6px 0 4px; }
+  #side .row { display: flex; gap: 10px; padding: 2px 0; line-height: 1.4; }
+  #side .row .k { color: var(--dim); width: 128px; flex: none; }
+  #side .row .v { flex: 1; overflow-wrap: anywhere; }
+  #side .row.bad .v { color: var(--bad); }
+  #side .row.good .v { color: var(--good); }
+  #side .note { margin: 4px 0; line-height: 1.45; color: var(--accent); }
+  #side .dim { color: var(--dim); }
+  #side ol { margin: 6px 0; padding: 0; list-style: none; }
+  #side li { display: flex; gap: 8px; padding: 6px 8px; border-radius: 6px; cursor: pointer; }
+  #side li:hover { background: rgba(255,255,255,.08); }
+  #side li.cur { color: var(--accent); }
+  #side li .n { color: var(--dim); min-width: 22px; text-align: right; }
+  #side li .name { flex: 1; overflow-wrap: anywhere; }
+  #side li .meta { color: var(--dim); font-size: 12px; white-space: nowrap; }
+
+  #help { position: absolute; inset: 0; display: grid; place-items: center; background: rgba(0,0,0,.55); }
+  #help .box { background: var(--panel); border-radius: 12px; padding: 18px 22px; max-height: calc(100% - 80px); overflow: auto;
+               columns: 2 300px; column-gap: 28px; width: min(760px, calc(100% - 40px)); }
+  #help h2 { column-span: all; font-size: 16px; margin: 0 0 10px; }
+  #help h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--accent); margin: 10px 0 4px; break-after: avoid; }
+  #help .k { display: flex; gap: 10px; padding: 2px 0; break-inside: avoid; }
+  #help .k span:first-child { min-width: 120px; color: var(--fg); }
+  #help .k span:last-child { color: var(--dim); }
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="video" playsinline preload="auto"></video>
+  <div id="subs"><div class="top"></div><div class="bottom"></div></div>
+  <div id="top"><span id="title"></span><span id="chapter"></span></div>
+  <div id="drop">
+    <div class="box">
+      <h1>MetalHDR Player</h1>
+      <div class="actions">
+        <button id="open-files" type="button">Open files…</button>
+        <button id="open-folder" type="button">Open folder…</button>
+      </div>
+      <p>or drop videos, subtitle files or a whole folder here.</p>
+      <p>MKV, MP4, MOV and WebM: H.264, HEVC (incl. HDR10), VP9 and AV1, with embedded or external subtitles (.srt, .ass, .vtt).</p>
+      <p><kbd>Space</kbd> play &nbsp; <kbd>←</kbd><kbd>→</kbd> seek &nbsp; <kbd>F</kbd> full screen &nbsp; <kbd>S</kbd> split compare &nbsp; <kbd>?</kbd> all shortcuts</p>
+      <div id="recent" hidden><h2>Recent</h2><ul></ul></div>
+    </div>
+  </div>
+  <div id="msg"></div>
+  <div id="osd"></div>
+  <div id="side" hidden>
+    <header><span id="side-title"></span><button id="side-close" type="button" title="Close (Esc)">✕</button></header>
+    <div id="side-body"></div>
+  </div>
+  <div id="controls">
+    <div id="seek" title="">
+      <div class="rail"><div class="ab" hidden></div><div class="played"></div></div>
+      <div class="marks"></div>
+      <div class="knob"></div>
+      <div id="preview" hidden><canvas width="192" height="108"></canvas><div class="ptime"></div><div class="pchap"></div></div>
+    </div>
+    <div class="row">
+      <button id="prev" title="Previous file (P)" hidden></button>
+      <button id="play" title="Play/pause (Space)"></button>
+      <button id="next" title="Next file (N)" hidden></button>
+      <span id="time" title="Click: show remaining time">0:00 / 0:00</span>
+      <button id="mute" title="Mute (M)"></button>
+      <input id="vol" type="range" min="0" max="200" step="1" value="100" title="Volume (↑/↓), up to 200%">
+      <span id="volpct">100%</span>
+      <span class="spacer"></span>
+      <select id="rate" title="Speed ([ / ], Backspace = 1×)"></select>
+      <button id="cc" title="Subtitles (C on/off, V next track, Z/X delay)">CC</button>
+      <button id="audio" title="Audio tracks, night mode, delay"></button>
+      <button id="chapters" title="Chapters (PgUp/PgDn)" hidden></button>
+      <button id="aspect" title="Aspect ratio (A)">Fit</button>
+      <button id="info" title="Media info (I)"></button>
+      <button id="list" title="Playlist (Shift+P)"></button>
+      <button id="split" title="Split compare: left = original (S)">A|B</button>
+      <button id="hdr" title="MetalHDR on/off (Alt+Shift+H)">HDR</button>
+      <button id="more" title="Loop, A-B loop, snapshot, aspect"></button>
+      <button id="open" title="Open (O files, Shift+O folder)"></button>
+      <button id="full" title="Full screen (F)"></button>
+    </div>
+  </div>
+  <div id="menu" hidden></div>
+  <div id="help" hidden></div>
+</div>
+<input id="file" type="file" hidden multiple accept="video/*,audio/*,.mkv,.mov,.mp4,.m4v,.webm,.ts,.m2ts,.srt,.vtt,.ass,.ssa">
+<input id="folder" type="file" hidden webkitdirectory>
+<script src="settings.js"></script>
+<script src="shaders.js"></script>
+<script src="content.js"></script>
+<script type="module" src="player.js"></script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+name: Bug report
+description: Something looks wrong or doesn't work
+body:
+  - type: input
+    id: mac
+    attributes: { label: Mac and display, placeholder: "MacBook Pro 16-inch M5 Pro, built-in display" }
+    validations: { required: true }
+  - type: input
+    id: versions
+    attributes: { label: macOS and MetalHDR versions, placeholder: "macOS 15.6, MetalHDR 0.9.0" }
+    validations: { required: true }
+  - type: input
+    id: app
+    attributes: { label: App or game, description: "Windowed or full screen?" }
+  - type: textarea
+    id: what
+    attributes: { label: What happened, and what did you expect? }
+    validations: { required: true }
+  - type: textarea
+    id: log
+    attributes: { label: Log, description: "The end of ~/Library/Logs/MetalHDR/metalhdr.log", render: text }

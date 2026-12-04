@@ -1,0 +1,87 @@
+import AVFoundation
+import Foundation
+import Metal
+
+// Headless playback check (no window, muted):
+//   --play-test <file> [--seconds 2] [--size WxH] [--settings '<json>']
+// Opens the file the way the player does (converting it if needed), plays it
+// muted, pulls frames at 120 Hz like the display link and renders each new one
+// offscreen; then seeks to the middle and checks frames keep coming.
+enum PlayTest {
+    static func run(_ a: [String]) -> Int32 {
+        func arg(_ k: String) -> String? { a.firstIndex(of: k).flatMap { $0 + 1 < a.count ? a[$0 + 1] : nil } }
+        guard let path = arg("--play-test") else { return 1 }
+        let seconds = Double(arg("--seconds") ?? "") ?? 2
+        var settings = Settings()
+        if let j = arg("--settings"), let d = j.data(using: .utf8), let s = try? JSONDecoder().decode(Settings.self, from: d) { settings = s }
+        let engine: PlaybackEngine
+        do { engine = try PlaybackEngine(); engine.renderer.neural.waitForLoad = true } catch { print(jsonString(["ok": false, "error": "\(error)"])); return 1 }
+        UserDefaults.standard.removeObject(forKey: "pos:\(path)")
+        var statuses: [String] = []
+        engine.onStatus = { statuses.append($0) }
+
+        var openError: String?
+        var done = false
+        Task {
+            do { try await engine.open(path) } catch { openError = error.localizedDescription }
+            done = true
+        }
+        let t0 = Date()
+        while !done, Date().timeIntervalSince(t0) < 600 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        if let openError { print(jsonString(["ok": false, "error": openError, "status": statuses])); return 2 }
+        let openMs = Date().timeIntervalSince(t0) * 1000
+
+        var ow = 1280, oh = 720
+        if let sz = arg("--size") { let p = sz.split(separator: "x").compactMap { Int($0) }; if p.count == 2 { ow = p[0]; oh = p[1] } }
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: ow, height: oh, mipmapped: false)
+        d.usage = [.renderTarget, .shaderRead]
+        let target = engine.renderer.device.makeTexture(descriptor: d)!
+        engine.player.isMuted = true
+
+        // Plays for `secs`, counting new frames; returns (frames, last pts, gpu ms).
+        func play(_ secs: Double) -> (Int, Double, Double) {
+            engine.player.play()
+            var n = 0, gpu = 0.0
+            let end = Date().addingTimeInterval(secs)
+            while Date() < end {
+                RunLoop.main.run(until: Date().addingTimeInterval(1.0 / 120))
+                if engine.pull(hostTime: CACurrentMediaTime()), let cmd = engine.renderer.queue.makeCommandBuffer() {
+                    _ = engine.draw(into: target, settings: settings, live: LiveDisplay(linear: 0.5, edrPotential: 16), cmd: cmd)
+                    cmd.commit(); cmd.waitUntilCompleted()
+                    gpu += (cmd.gpuEndTime - cmd.gpuStartTime) * 1000
+                    n += 1
+                }
+            }
+            engine.player.pause()
+            // HDR sources bypass the pipeline: report the player's clock instead.
+            let pts = engine.hdrSource == nil && engine.framePTS.isValid ? engine.framePTS.seconds : engine.player.currentTime().seconds
+            return (n, pts.isFinite ? pts : -1, n > 0 ? gpu / Double(n) : 0)
+        }
+        let (n1, pts1, gpu1) = play(seconds)
+        let dur = engine.player.currentItem?.duration.seconds ?? 0
+        var seekOK = false
+        let mid = dur.isFinite && dur > 1 ? dur / 2 : 0
+        engine.player.seek(to: CMTime(seconds: mid, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { seekOK = $0 }
+        let ts = Date()
+        while !seekOK, Date().timeIntervalSince(ts) < 5 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        let (n2, pts2, _) = play(min(1, seconds))
+
+        var audio: [String] = []
+        var audioDone = false
+        Task {
+            if let (_, opts) = await engine.audioOptions() { audio = opts.map { $0.displayName } }
+            audioDone = true
+        }
+        while !audioDone { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        let st = engine.renderer.stats
+        print(jsonString([
+            "ok": true, "openMs": Int(openMs), "prepared": engine.prepared, "status": statuses,
+            "hdrSource": engine.hdrSource ?? NSNull(), "natural": [engine.naturalSize.width, engine.naturalSize.height],
+            "duration": dur.isFinite ? dur : 0, "frames": n1, "lastPts": pts1, "gpuMs": gpu1,
+            "seekTo": mid, "framesAfterSeek": n2, "ptsAfterSeek": pts2,
+            "upscaler": st.upscaler, "level": st.level, "source": [st.source.0, st.source.1], "audioTracks": audio,
+            "status_ok": engine.player.currentItem?.status == .readyToPlay,
+        ]))
+        return 0
+    }
+}

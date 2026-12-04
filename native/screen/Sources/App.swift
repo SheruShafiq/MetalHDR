@@ -1,0 +1,145 @@
+import AppKit
+import ServiceManagement
+
+enum ScreenApp {
+    static let delegate = AppDelegate()
+    static func run() -> Never {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        app.delegate = delegate
+        app.run()
+        exit(0)
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private var item: NSStatusItem!
+    private let menu = NSMenu()
+    private var settings: SettingsWindow?
+    private var welcome: WelcomeWindow?
+    private var frontApp: NSRunningApplication?
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        Log.fileName = "metalhdr.log"
+        // Two copies would each process the other's overlay.
+        let twins = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "").filter { $0.processIdentifier != getpid() && !$0.isTerminated }
+        if !twins.isEmpty { Log.write("already running; quitting this copy"); exit(0) }
+        // Run from the disk image (or a quarantined copy macOS relocated), permissions and the login item would not stick.
+        let path = Bundle.main.bundlePath
+        if path.hasPrefix("/Volumes/") || path.contains("/AppTranslocation/") {
+            let a = NSAlert()
+            a.messageText = "Move MetalHDR to your Applications folder"
+            a.informativeText = "Drag MetalHDR into Applications, then open it from there."
+            NSApp.activate(ignoringOtherApps: true)
+            a.runModal()
+            exit(0)
+        }
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        menu.delegate = self
+        item.menu = menu
+        updateIcon()
+        // Remember the app in front before our menu opens (menu bar items don't take focus,
+        // but be safe): "HDR for <app>" acts on it.
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] n in
+            if let a = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication, a.processIdentifier != getpid() { self?.frontApp = a }
+        }
+        frontApp = NSWorkspace.shared.frontmostApplication
+        NotificationCenter.default.addObserver(forName: Engine.stateChanged, object: nil, queue: .main) { [weak self] _ in self?.updateIcon() }
+        NotificationCenter.default.addObserver(forName: Store.changed, object: nil, queue: .main) { [weak self] _ in self?.updateIcon() }
+        Control.serve()
+        Engine.shared.setup()
+        if !UserDefaults.standard.bool(forKey: WelcomeWindow.shownKey) {
+            welcome = WelcomeWindow()
+            welcome?.show()
+        } else if !Engine.shared.hasPermission { Engine.shared.requestPermission() }
+    }
+
+    private func updateIcon() {
+        let d = Store.shared.data
+        let active = d.master && Engine.shared.running
+        item.button?.image = NSImage(systemSymbolName: active ? "sun.max.fill" : "sun.max", accessibilityDescription: "MetalHDR")
+        item.button?.appearsDisabled = !d.master
+        item.button?.toolTip = active ? "MetalHDR: HDR on" : d.master ? "MetalHDR: on, no app with HDR is open" : "MetalHDR: off"
+    }
+
+    func menuNeedsUpdate(_ m: NSMenu) {
+        m.removeAllItems()
+        let d = Store.shared.data
+        func add(_ title: String, _ sel: Selector?, _ state: Bool? = nil, key: String = "", obj: Any? = nil) -> NSMenuItem {
+            let i = NSMenuItem(title: title, action: sel, keyEquivalent: key)
+            i.target = self
+            if let state { i.state = state ? .on : .off }
+            i.representedObject = obj
+            m.addItem(i)
+            return i
+        }
+        _ = add("HDR", #selector(toggleMaster), d.master)
+        if let e = Engine.shared.lastError {
+            let i = add("⚠︎ \(e)", Engine.shared.hasPermission ? nil : #selector(openPrivacy))
+            i.toolTip = e
+        } else if Engine.shared.running {
+            let st = Engine.shared.status()
+            let ds = st["displays"] as? [[String: Any]] ?? []
+            let fps = ds.compactMap { $0["fps"] as? Double }.max() ?? 0
+            let ms = ds.compactMap { $0["gpuMs"] as? Double }.max() ?? 0
+            _ = add(String(format: "Running · %.0f fps · GPU %.1f ms", fps, ms), nil)
+        }
+        m.addItem(.separator())
+        if let a = frontApp, let b = a.bundleIdentifier, a.processIdentifier != getpid() {
+            _ = add("HDR for “\(a.localizedName ?? b)”", #selector(toggleApp(_:)), Store.shared.isEnabled(b), obj: a)
+        }
+        let apps = NSMenuItem(title: "Apps", action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && $0.processIdentifier != getpid() && !systemBundles.contains($0.bundleIdentifier ?? "") }
+            .sorted { ($0.localizedName ?? "").localizedCaseInsensitiveCompare($1.localizedName ?? "") == .orderedAscending }
+        for a in running {
+            guard let b = a.bundleIdentifier else { continue }
+            let i = NSMenuItem(title: a.localizedName ?? b, action: #selector(toggleApp(_:)), keyEquivalent: "")
+            i.target = self; i.state = Store.shared.isEnabled(b) ? .on : .off; i.representedObject = a
+            i.image = a.icon.map { ic in let c = ic.copy() as! NSImage; c.size = NSSize(width: 16, height: 16); return c }
+            sub.addItem(i)
+        }
+        sub.addItem(.separator())
+        let def = NSMenuItem(title: "HDR for apps without their own setting", action: #selector(toggleDefault), keyEquivalent: "")
+        def.target = self; def.state = d.defaultEnabled ? .on : .off
+        sub.addItem(def)
+        apps.submenu = sub
+        m.addItem(apps)
+        m.addItem(.separator())
+        _ = add("Settings…", #selector(showSettings), key: ",")
+        _ = add("Show Where HDR Applies", #selector(toggleMask), Engine.shared.showMask)
+        _ = add("Open at Login", #selector(toggleLogin), SMAppService.mainApp.status == .enabled)
+        m.addItem(.separator())
+        _ = add("About MetalHDR", #selector(about))
+        _ = add("Quit MetalHDR", #selector(quit), key: "q")
+    }
+
+    @objc private func toggleMaster() { Store.shared.data.master.toggle() }
+    @objc private func toggleDefault() { Store.shared.data.defaultEnabled.toggle() }
+    @objc private func toggleMask() { Engine.shared.showMask.toggle() }
+    @objc private func toggleApp(_ i: NSMenuItem) {
+        guard let a = i.representedObject as? NSRunningApplication, let b = a.bundleIdentifier else { return }
+        Store.shared.setEnabled(b, !Store.shared.isEnabled(b), name: a.localizedName)
+    }
+    @objc private func toggleLogin() {
+        do {
+            if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() } else { try SMAppService.mainApp.register() }
+        } catch { Log.write("login item: \(error.localizedDescription)") }
+    }
+    @objc private func openPrivacy() {
+        Engine.shared.requestPermission()
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+    }
+    @objc private func showSettings() {
+        if settings == nil { settings = SettingsWindow() }
+        NSApp.activate(ignoringOtherApps: true)
+        settings?.show(app: frontApp)
+    }
+    @objc private func about() {
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.orderFrontStandardAboutPanel(options: [.credits: NSAttributedString(
+            string: "Free and open source (MIT).\nIncludes code based on AMD FidelityFX Super Resolution 1 (MIT).",
+            attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor])])
+    }
+    @objc private func quit() { NSApp.terminate(nil) }
+}

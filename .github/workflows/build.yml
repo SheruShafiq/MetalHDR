@@ -1,0 +1,15 @@
+name: Build
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build MetalHDR
+        run: native/screen/build.sh
+      - name: Check the app bundle
+        run: codesign --verify --strict native/screen/build/MetalHDR.app

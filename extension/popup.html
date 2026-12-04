@@ -1,0 +1,83 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 13px system-ui, -apple-system, sans-serif; margin: 0; padding: 12px 14px; width: 300px; }
+  h1 { font-size: 14px; margin: 0 0 6px; display: flex; justify-content: space-between; align-items: center; }
+  h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: GrayText; margin: 14px 0 2px; }
+  label { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 7px 0; }
+  input[type=range] { width: 120px; }
+  select { width: 150px; }
+  .val { font-variant-numeric: tabular-nums; min-width: 44px; text-align: right; }
+  .sub { color: GrayText; font-size: 11px; margin: -4px 0 6px; line-height: 1.35; }
+  .hint { color: GrayText; font-size: 11px; margin-top: 12px; line-height: 1.4; }
+  button { font: inherit; font-size: 11px; }
+</style>
+</head>
+<body>
+  <h1>MetalHDR <label style="margin:0">On <input id="enabled" type="checkbox"></label></h1>
+
+  <h2>HDR</h2>
+  <label>SDR → HDR <input id="hdr" type="checkbox"></label>
+  <label>Peak brightness <input id="peakNits" type="range" min="400" max="2000" step="10"><span class="val" id="peakNitsVal"></span></label>
+  <label>Middle grey <input id="midGreyNits" type="range" min="10" max="100" step="1"><span class="val" id="midGreyNitsVal"></span></label>
+  <label>Contrast <input id="contrast" type="range" min="-50" max="50" step="1"><span class="val" id="contrastVal"></span></label>
+  <label>Saturation <input id="saturation" type="range" min="-50" max="50" step="1"><span class="val" id="saturationVal"></span></label>
+
+  <h2>Your display</h2>
+  <label>Follow macOS brightness <input id="brightnessAuto" type="checkbox"></label>
+  <div class="sub" id="helperInfo"></div>
+  <label id="brightnessRow">Mac brightness <input id="brightness" type="range" min="0" max="100" step="1"><span class="val" id="brightnessVal"></span></label>
+  <div class="sub"><span id="brightnessHint">Set it to where your Mac's brightness slider is (Control Center).</span> <span id="sdrWhiteInfo"></span></div>
+  <label>Display
+    <select id="display"></select>
+  </label>
+  <label id="customRow">Brightest SDR white <input id="customSdrMax" type="range" min="300" max="1600" step="10"><span class="val" id="customSdrMaxVal"></span></label>
+
+  <h2>Pop</h2>
+  <label>Colorful highlights <input id="colorfulHighlights" type="range" min="0" max="100" step="1"><span class="val" id="colorfulHighlightsVal"></span></label>
+  <div class="sub">Saturated lights (neon, fire, stage lights) brighten too, not just white ones.</div>
+  <label>Wide color <input id="wideColor" type="range" min="0" max="100" step="1"><span class="val" id="wideColorVal"></span></label>
+  <div class="sub">Pushes already-vivid colours out into the XDR panel's P3 range. Skin tones and greys are left alone.</div>
+  <label>Specular pop <input id="specularPop" type="range" min="0" max="100" step="1"><span class="val" id="specularPopVal"></span></label>
+  <div class="sub">Small bright details brighter than their surroundings (glints, reflections, lamps) go further toward peak.</div>
+  <label>Deband <input id="deband" type="checkbox"></label>
+
+  <h2>Super resolution</h2>
+  <label>Quality
+    <select id="vsr">
+      <option value="-1">Auto</option>
+      <option value="0">Off</option>
+      <option value="1">1</option>
+      <option value="2">2</option>
+      <option value="3">3</option>
+      <option value="4">4</option>
+    </select>
+  </label>
+  <label>Upscaler
+    <select id="upscaler">
+      <option value="neural">Neural (ArtCNN)</option>
+      <option value="classic">Classic (FSR 1-style)</option>
+    </select>
+  </label>
+
+  <h2>View</h2>
+  <label>Mode
+    <select id="view">
+      <option value="normal">Normal</option>
+      <option value="split">Split (left = original)</option>
+      <option value="edr-test">EDR test patches</option>
+    </select>
+  </label>
+  <label>Stats overlay <input id="showHud" type="checkbox"></label>
+  <label>Hide original video <input id="hideOriginal" type="checkbox"></label>
+  <button id="reset">Reset to defaults</button>
+
+  <button id="openPlayer">Open a video file…</button>
+  <div class="hint">Alt+Shift+H toggles on/off. Defaults: Middle grey 50, Contrast 0 (gamma 2.0; +25 ≈ 2.2), Saturation 0 (−25 is neutral). HDR videos are passed through untouched; upscaling runs only when the video is shown larger than its resolution.</div>
+  <script src="settings.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>
