@@ -8,6 +8,11 @@
 
 [**Download**](../../releases/latest) · [Guide](docs/guide.md) · [How it works](docs/how-it-works.md) · [Changelog](CHANGELOG.md)
 
+<a href="docs/images/comparison-hdr.mp4"><img src="docs/images/comparison.webp" width="900" alt="The same film scenes side by side: plain SDR on the left, MetalHDR on the right, with a moving divider"></a>
+
+This preview is simulated for SDR screens. [**Watch it in real HDR**](docs/images/comparison-hdr.mp4) on an HDR display.<br>
+<sub>Film: <a href="https://studio.blender.org/films/charge/">CHARGE</a>, (CC) Blender Foundation, <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>. HDR processing added.</sub>
+
 </div>
 
 Most games and videos on the Mac use a fraction of what an XDR display can show. MetalHDR expands their highlights and colours into real HDR, live, for the apps you choose. The idea comes from NVIDIA's RTX HDR on Windows.

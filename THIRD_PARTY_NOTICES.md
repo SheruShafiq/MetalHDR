@@ -65,3 +65,10 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## CHARGE (comparison video)
+
+`docs/images/comparison-hdr.mp4` and `docs/images/comparison.webp` show frames
+from the film [CHARGE](https://studio.blender.org/films/charge/), (CC) Blender
+Foundation | studio.blender.org, under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). HDR processing was added.
