@@ -10,6 +10,9 @@
 // the current SDR white: read live from macOS by the MetalHDR Helper
 // ('brightnessAuto'), or from 'brightness' (where the user says the macOS
 // slider is) on the chosen 'display'.
+// The Chrome Web Store version has no nativeMessaging permission, so no Helper.
+function metalHdrCanUseHelper() { return !!chrome.runtime.getManifest().permissions?.includes('nativeMessaging'); }
+
 var METALHDR_DEFAULTS = Object.freeze({
   enabled: true,
 

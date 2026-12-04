@@ -599,7 +599,7 @@
     if (settings.brightnessAuto && d && Number.isFinite(d.linear)) {
       return `brightness auto ${Math.round(d.brightness * 100)}% (helper)  EDR headroom now ${d.edrNow}x, max ${d.edrPotential}x`;
     }
-    return `brightness manual ${settings.brightness}%${live?.connected ? '' : '  (MetalHDR Helper not connected)'}`;
+    return `brightness manual ${settings.brightness}%${live?.connected || !metalHdrCanUseHelper() ? '' : '  (MetalHDR Helper not connected)'}`;
   }
   function setLive(v) {
     live = v ?? null;

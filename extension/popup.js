@@ -34,7 +34,7 @@ function showSdrWhite() {
   const cp = metalHdrCurveParams(s, d);
   $('sdrWhiteInfo').textContent = `SDR white ≈ ${Math.round(cp.sdrWhite)} nits; highlights up to ${Math.round(cp.peakNits)} nits.`;
   $('customRow').style.display = s.display === 'custom' ? '' : 'none';
-  $('helperInfo').textContent = live?.connected
+  $('helperInfo').textContent = !metalHdrCanUseHelper() ? '' : live?.connected
     ? `MetalHDR Helper ${live.version ?? ''} connected${live.ffmpeg ? '' : ' (ffmpeg missing: brew install ffmpeg)'}.`
     : 'MetalHDR Helper not installed: run native/install.sh for automatic brightness and VLC-level file support.';
 }
@@ -53,6 +53,8 @@ function show(s) {
   current = s;
   showSdrWhite();
 }
+
+if (!metalHdrCanUseHelper()) $('brightnessAuto').closest('label').style.display = 'none';
 
 const load = () => chrome.storage.sync.get(METALHDR_DEFAULTS, show);
 load();

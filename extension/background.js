@@ -19,6 +19,7 @@ async function setLive(patch) {
 }
 
 function connect() {
+  if (!chrome.runtime.connectNative) return Promise.resolve(null);   // Web Store version: no Helper
   if (helper && !helper.closed) return Promise.resolve(helper);
   if (connecting) return connecting;
   connecting = (async () => {

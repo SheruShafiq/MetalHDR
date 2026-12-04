@@ -455,6 +455,7 @@ video.addEventListener('ended', () => {
 // copying what Chrome decodes and converting the rest.
 let helperStatus = null;
 async function playViaHelper(c, { why = '' } = {}) {
+  if (!metalHdrCanUseHelper()) return false;
   if (c.helperTried) return !!c.helper;
   c.helperTried = true;
   c.helperPending = true;

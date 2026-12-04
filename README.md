@@ -16,7 +16,7 @@ Most games and videos on the Mac use a fraction of what an XDR display can show.
 - **Per app:** turn it on only where you want it, with separate settings for each app.
 - **Leaves real HDR alone:** HDR video and photos show through untouched.
 - **Follows your brightness:** dim the screen and the HDR picture dims with it.
-- **Private:** MetalHDR saves nothing from your screen and makes no network connections.
+- **Private:** MetalHDR saves nothing from your screen and makes no network connections. [Privacy policy](docs/privacy.md)
 
 <div align="center">
 <picture>
@@ -60,7 +60,7 @@ You only need Apple's command line tools (`xcode-select --install`):
 native/screen/build.sh
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). The repository also has an experimental [Chrome extension and video player](docs/extension-and-player.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md). There's also an experimental [Chrome extension and video player](docs/extension-and-player.md); the extension is available as a zip with [the latest release](../../releases/latest).
 
 ## Licence
 
