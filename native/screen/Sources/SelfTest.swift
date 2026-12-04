@@ -32,7 +32,7 @@ enum SelfTest {
         let W = 800, H = 500
         // Capture: four columns of flat colour so neighbourhood effects (deband, spec pop) stay out of it.
         //   x <  200: 50% sRGB grey; 200..400: white; 400..600: HDR white (2.0); >= 600: white
-        func capture(linear: Bool, grey: Double = 0.5) -> MTLTexture {
+        func capture(linear: Bool, grey: Double = 0.5, rgb: [UInt8]? = nil) -> MTLTexture {
             let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: linear ? .rgba16Float : .bgra8Unorm, width: W, height: H, mipmapped: false)
             d.usage = [.shaderRead]
             let t = gpu.device.makeTexture(descriptor: d)!
@@ -50,7 +50,7 @@ enum SelfTest {
                 for y in 0..<H { for x in 0..<W {
                     let v: UInt8 = x < 200 ? UInt8((grey * 255).rounded()) : 255
                     let i = (y * W + x) * 4
-                    px[i] = v; px[i + 1] = v; px[i + 2] = v; px[i + 3] = 255
+                    px[i] = rgb?[2] ?? v; px[i + 1] = rgb?[1] ?? v; px[i + 2] = rgb?[0] ?? v; px[i + 3] = 255
                 } }
                 t.replace(region: MTLRegionMake2D(0, 0, W, H), mipmapLevel: 0, withBytes: px, bytesPerRow: W * 4)
             }
@@ -105,6 +105,41 @@ enum SelfTest {
             check(black[1] == 0 && near < 0.2, "\(linear ? "HDR" : "8-bit") capture: black stays 0 and near-black stays deep", near)
             check(rising, "\(linear ? "HDR" : "8-bit") capture: brighter in, brighter out")
         }
+
+        // Colours keep their hue at any setting (an orange must not turn red), and stay within the peak.
+        func hue(_ c: [Double]) -> Double {   // Oklab hue in degrees, of linear BT.709
+            let l = cbrt(0.4122214708 * c[0] + 0.5363325363 * c[1] + 0.0514459929 * c[2])
+            let m = cbrt(0.2119034982 * c[0] + 0.6806995451 * c[1] + 0.1073969566 * c[2])
+            let n = cbrt(0.0883024619 * c[0] + 0.2817188376 * c[1] + 0.6299787005 * c[2])
+            return atan2(0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * n, 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * n) * 180 / .pi
+        }
+        var maxed = noSpec; maxed.contrast = 50; maxed.saturation = 50; maxed.wideColor = 100; maxed.midGreyNits = 200
+        let colours: [(String, [UInt8])] = [("brown-orange", [150, 85, 35]), ("orange", [230, 140, 40]), ("dark brown", [70, 42, 22]), ("skin", [224, 172, 140]), ("yellow", [235, 215, 60]),
+                                            ("grass", [80, 140, 50]), ("sky", [110, 170, 230]), ("purple", [130, 70, 170]), ("red", [200, 40, 35]), ("pure orange", [255, 128, 0])]
+        for (name, base) in [("stock", noSpec), ("everything at max", maxed)] {
+            for mix in [0.0, 35, 100] {
+                var t = base; t.colorfulHighlights = mix
+                let pr = DisplaySession.profile(t, live)
+                var shifts: [String] = [], worst = 0.0, top = 0.0
+                for (n, rgb) in colours {
+                    let o = render(capture(linear: false, rgb: rgb), linear: false, profile: pr)(150, 100).map(Double.init)
+                    let src = rgb.map { v -> Double in let e = Double(v) / 255; return e <= 0.04045 ? e / 12.92 : pow((e + 0.055) / 1.055, 2.4) }
+                    let out = [1.22494 * o[0] - 0.2249401 * o[1], -0.0420568 * o[0] + 1.0420569 * o[1], -0.0196377 * o[0] - 0.078636 * o[1] + 1.0982736 * o[2]]
+                    var d = hue(out) - hue(src); if d > 180 { d -= 360 }; if d < -180 { d += 360 }
+                    worst = max(worst, abs(d)); top = max(top, o[0], o[1], o[2])
+                    shifts.append(String(format: "%@ %+.1f°", n, d))
+                }
+                check(worst < 3 && top <= c.peak * 1.01, "\(name), colorful highlights \(Int(mix)): hues kept, nothing above the peak", shifts + [String(format: "brightest %.2f of %.2f", top, c.peak)])
+            }
+        }
+        // Contrast parts light from dark around middle grey: darks drop, the darkest to 0, lights rise.
+        var high = noSpec; high.contrast = 50
+        let tones = [8, 16, 26, 51, 90, 128, 180, 220, 255].map { code -> (Int, Double, Double) in
+            let cap = capture(linear: false, grey: Double(code) / 255)
+            return (code, Double(render(cap, linear: false, profile: profFlat)(150, 100)[1]) * 600, Double(render(cap, linear: false, profile: DisplaySession.profile(high, live))(150, 100)[1]) * 600)
+        }
+        check(tones[0].2 == 0 && tones[3].2 < tones[3].1 * 0.5 && abs(tones[5].2 / tones[5].1 - 1) < 0.05 && tones[6].2 > tones[6].1 * 1.1,
+              "Contrast at max: darks darker, near-black 0, middle grey kept, lights lighter", tones.map { String(format: "%d: %.2f → %.2f nits", $0.0, $0.1, $0.2) })
 
         // Dimming or brightening the screen must not change the picture relative to SDR white.
         for linear in [0.01, 0.1, 1.0] {

@@ -9,7 +9,7 @@ struct MaskRect { var r: SIMD4<Float>; var idx: UInt32; var radius: Float; var p
 struct ScrProfile {
     var gamma: Float, paperWhite: Float, pRel: Float, peak: Float
     var saturation: Float, colorMix: Float, wideColor: Float, specPop: Float
-    var deband: Float, a: Float = 0, b: Float = 0, c: Float = 0
+    var deband: Float, toe: Float = 0, black: Float = 0, c: Float = 0
 }
 struct ScrU { var size: SIMD2<Float>; var debandThr: Float; var debandRadius: Float; var showMask: Float; var a: Float = 0, b: Float = 0, c: Float = 0 }
 struct ScrIn { var linearInput: Float; var a: Float = 0, b: Float = 0, c: Float = 0 }
@@ -300,7 +300,7 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
         return ScrProfile(gamma: Float(c.gamma), paperWhite: Float(c.paperWhite), pRel: Float(c.pRel), peak: Float(c.peak),
                           saturation: Float(c.saturation), colorMix: Float(c.colorMix), wideColor: Float(s.wideColor / 100),
                           specPop: Float(s.specularPop / 100), deband: s.deband ? 1 : 0,
-                          a: Float(pow(0.0035, c.gamma)))   // toe
+                          toe: Float(0.214 * pow(0.0035 / 0.214, c.gamma)), black: Float(srgbToLinear(16 / 255 * max(s.contrast, 0) / 50)))
     }
 }
 
@@ -308,8 +308,9 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
 // screen at full brightness, and scale down with it, so dimming the screen dims HDR
 // equally. (The player keeps absolute nits.)
 func fullWhiteNits(_ s: Settings) -> Double { (displayModels[s.display] ?? displayModels["xdr"]!).sdrMax ?? s.customSdrMax }
+func srgbToLinear(_ v: Double) -> Double { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
 // The curve, on linear SDR light x (1 = SDR white), in shader terms:
-//   x' = x ^ gamma                                 contrast (1 = as in SDR)
+//   x' = x, parted around 50% grey by gamma        contrast (1 = as in SDR); the darkest go to 0
 //   out = paperWhite toe(x') + (peak - paperWhite) x' ^ pRel
 // paperWhite is solved so that 50% grey lands on the middle grey setting. With the stock
 // settings it's 1 to within a few percent, so shadows look as they do in SDR.
@@ -322,8 +323,8 @@ func screenCurve(_ s: Settings, _ live: LiveDisplay?) -> CurveParams {
     t.midGreyNits *= k
     var c = curveParams(t, live)
     let boost = 3.5
-    c.gamma = 1 + s.contrast / 250
-    let x = pow(pow((0.5 + 0.055) / 1.055, 2.4), c.gamma), xb = pow(x, boost)
+    c.gamma = 1 + s.contrast / (s.contrast > 0 ? 80 : 250)
+    let x = srgbToLinear(0.5), xb = pow(x, boost)
     c.paperWhite = min(max((t.midGreyNits / c.sdrWhite - c.peak * xb) / (x - xb), 0.01), c.peak)
     c.pRel = boost
     return c
