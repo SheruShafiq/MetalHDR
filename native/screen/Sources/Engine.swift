@@ -22,6 +22,7 @@ final class Engine {
     private(set) var sessions: [CGDirectDisplayID: DisplaySession] = [:]
     private(set) var running = false
     private(set) var lastError: String?
+    private(set) var frontPID: pid_t = 0   // the app in front
     private var starting = false
     private var liveTimer: Timer?
     var showMask = false { didSet { sessions.values.forEach { $0.showMask = showMask; $0.refresh() } } }
@@ -46,6 +47,12 @@ final class Engine {
             ws.addObserver(forName: n, object: nil, queue: .main) { [weak self] note in
                 if n == NSWorkspace.didWakeNotification { self?.restart() } else { self?.update() }
             }
+        }
+        frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        ws.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            guard let a = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            self?.frontPID = a.processIdentifier
+            self?.sessions.values.forEach { $0.refresh() }
         }
         liveTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.readLive() }
         update()

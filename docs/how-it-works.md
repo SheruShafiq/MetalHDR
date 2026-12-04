@@ -7,7 +7,7 @@ screen ──ScreenCaptureKit──▶ capture ──Metal──▶ HDR picture 
 
 1. **Capture.** ScreenCaptureKit delivers each HDR-capable display as linear half-float frames. MetalHDR's overlay is left out; otherwise it would process its own output.
 2. **Mask.** The window list, drawn back to front, marks which app owns each pixel and which settings apply. A window with HDR off covers one with HDR on correctly.
-3. **Tone curve.** An inverse tone-mapping curve keeps shadows and midtones in place and raises highlights smoothly to the chosen peak. Debanding, highlight and wide-colour steps follow.
+3. **Tone curve.** An inverse tone-mapping curve keeps shadows and midtones close to their SDR brightness, keeps near-black deep, and raises highlights smoothly to the chosen peak. Debanding, highlight and wide-colour steps follow.
 4. **Overlay.** The result is drawn in a transparent window above apps and below the menu bar, using extended dynamic range. Pixels brighter than normal white are already HDR, so the overlay stays transparent there.
 
 Capture runs only while an app with HDR on is running.
@@ -36,4 +36,4 @@ Measured on an M5 Pro at 3456×2234: 0.7 ms of GPU time per frame in the synthet
 | `native/screen/Sources/Session.swift` | Capture, mask and overlay for one display |
 | `native/screen/Sources/ScreenShaders.swift` | The GPU passes |
 | `native/screen/Sources/Control.swift` | Command-line control, such as `MetalHDR --ctl '{"cmd":"status"}'` |
-| `native/player/Sources/Settings.swift` | The tone curve, shared with the player |
+| `native/player/Sources/Settings.swift` | Settings and display readings, shared with the player |

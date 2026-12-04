@@ -70,7 +70,8 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
         window = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false, screen: screen)
         super.init()
         // Below the menu bar (menus and the menu bar stay real), above app windows, floating panels and the Dock.
-        window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) - 1)
+        // Raised above a full-screen game that covers the menu bar (see overlayLevel).
+        window.level = NSWindow.Level(rawValue: DisplaySession.baseLevel)
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = false
@@ -215,12 +216,48 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
     // Window rectangles back to front, each with its app's profile slot (0 = off),
     // and the profiles (slot 0 unused).
     private var bundleCache: [pid_t: String] = [:]
+    private func bundle(_ pid: pid_t) -> String {
+        if let c = bundleCache[pid] { return c }
+        let b = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "pid:\(pid)"
+        bundleCache[pid] = b
+        return b
+    }
+
+    static let baseLevel = Int(CGWindowLevelForKey(.mainMenuWindow)) - 1
+    private var level = baseLevel, raisedFor: pid_t = 0
+
+    // Some full-screen games and streams (SDL apps such as Moonlight, for one) put their
+    // window above the menu bar, so above our overlay too. While such a window of an app
+    // with HDR on covers the display, the overlay goes right above it. Only for the app in
+    // front (or the one it's already raised for), so other tools' see-through windows don't count.
+    static func overlayLevel(_ list: [[String: Any]], display: CGRect, apps: Set<pid_t>, on: (pid_t) -> Bool) -> (level: Int, pid: pid_t) {
+        for info in list {   // front to back
+            guard let layer = info[kCGWindowLayer as String] as? Int, layer >= baseLevel,
+                  layer <= Int(CGShieldingWindowLevel()),
+                  let pid = info[kCGWindowOwnerPID as String] as? pid_t, apps.contains(pid),
+                  let bd = info[kCGWindowBounds as String] as? NSDictionary, let b = CGRect(dictionaryRepresentation: bd),
+                  (info[kCGWindowAlpha as String] as? Double ?? 1) > 0.01 else { continue }
+            let r = b.intersection(display)
+            if !r.isNull, r.width >= display.width - 1, r.height >= display.height * 0.9, on(pid) { return (layer + 1, pid) }
+        }
+        return (baseLevel, 0)
+    }
+
     private func buildMask(w: Int, h: Int) -> ([MaskRect], [ScrProfile], Int) {
         let d = Store.shared.data
         var profiles = [ScrProfile(gamma: 2.2, paperWhite: 1, pRel: 1, peak: 1, saturation: 1, colorMix: 0, wideColor: 0, specPop: 0, deband: 0)]
         guard d.master else { return ([], profiles, 0) }
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return ([], profiles, 0) }
-        let overlayLevel = Int(CGWindowLevelForKey(.mainMenuWindow)) - 1
+        let want = DisplaySession.overlayLevel(list, display: pointBounds, apps: [Engine.shared.frontPID, raisedFor]) { pid in
+            let b = bundle(pid)
+            return pid != getpid() && !systemBundles.contains(b) && Store.shared.isEnabled(b, data: d)
+        }
+        raisedFor = want.pid
+        if want.level != level {
+            level = want.level
+            Log.write("display \(displayID): overlay at window level \(want.level)" + (want.pid != 0 ? ", above \(bundle(want.pid))" : ""))
+            DispatchQueue.main.async { [window] in window.level = NSWindow.Level(rawValue: want.level) }
+        }
         let sx = Float(w) / Float(pointBounds.width), sy = Float(h) / Float(pointBounds.height)
         let radius = Float(d.cornerRadius) * sx
         var slots: [String: UInt32] = [:]
@@ -228,20 +265,17 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
         var on = 0
         let me = getpid()
         for info in list.reversed() {   // the list is front to back
-            guard let layer = info[kCGWindowLayer as String] as? Int, layer >= 0, layer < overlayLevel,
+            guard let layer = info[kCGWindowLayer as String] as? Int, layer >= 0, layer < level,
                   let pid = info[kCGWindowOwnerPID as String] as? pid_t,
                   let bd = info[kCGWindowBounds as String] as? NSDictionary, let b = CGRect(dictionaryRepresentation: bd),
                   (info[kCGWindowAlpha as String] as? Double ?? 1) > 0.01 else { continue }
             let r = b.intersection(pointBounds)
             if r.isNull || r.width < 1 || r.height < 1 { continue }
             if pid == me { continue }
-            let bundle: String
-            if let c = bundleCache[pid] { bundle = c } else {
-                bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "pid:\(pid)"
-                bundleCache[pid] = bundle
-            }
+            let bundle = self.bundle(pid)
             var idx: UInt32 = 0
-            if !systemBundles.contains(bundle), Store.shared.isEnabled(bundle, data: d) {
+            // The menu bar belongs to the Window Server, which has no bundle.
+            if info[kCGWindowOwnerName as String] as? String != "Window Server", !systemBundles.contains(bundle), Store.shared.isEnabled(bundle, data: d) {
                 if let s = slots[bundle] { idx = s } else if profiles.count < 32 {
                     profiles.append(profile(Store.shared.settings(bundle, data: d)))
                     idx = UInt32(profiles.count - 1)
@@ -262,10 +296,11 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
     func profile(_ s: Settings) -> ScrProfile { DisplaySession.profile(s, live) }
     static func profile(_ s: Settings, _ live: LiveDisplay?) -> ScrProfile {
         let c = screenCurve(s, live)
-        guard s.hdr else { return ScrProfile(gamma: 2.2, paperWhite: 1, pRel: 1.0001, peak: 1, saturation: 1, colorMix: 0, wideColor: 0, specPop: 0, deband: 0) }
+        guard s.hdr else { return ScrProfile(gamma: 1, paperWhite: 1, pRel: 1, peak: 1, saturation: 1, colorMix: 0, wideColor: 0, specPop: 0, deband: 0) }
         return ScrProfile(gamma: Float(c.gamma), paperWhite: Float(c.paperWhite), pRel: Float(c.pRel), peak: Float(c.peak),
                           saturation: Float(c.saturation), colorMix: Float(c.colorMix), wideColor: Float(s.wideColor / 100),
-                          specPop: Float(s.specularPop / 100), deband: s.deband ? 1 : 0)
+                          specPop: Float(s.specularPop / 100), deband: s.deband ? 1 : 0,
+                          a: Float(pow(0.0035, c.gamma)))   // toe
     }
 }
 
@@ -273,13 +308,25 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
 // screen at full brightness, and scale down with it, so dimming the screen dims HDR
 // equally. (The player keeps absolute nits.)
 func fullWhiteNits(_ s: Settings) -> Double { (displayModels[s.display] ?? displayModels["xdr"]!).sdrMax ?? s.customSdrMax }
+// The curve, on linear SDR light x (1 = SDR white), in shader terms:
+//   x' = x ^ gamma                                 contrast (1 = as in SDR)
+//   out = paperWhite toe(x') + (peak - paperWhite) x' ^ pRel
+// paperWhite is solved so that 50% grey lands on the middle grey setting. With the stock
+// settings it's 1 to within a few percent, so shadows look as they do in SDR.
+// The toe darkens only near-black (under about 4 nits at full brightness).
 func screenCurve(_ s: Settings, _ live: LiveDisplay?) -> CurveParams {
     var t = s
     let k = sdrWhiteNits(s, live) / fullWhiteNits(s)
     if let p = (displayModels[s.display] ?? displayModels["xdr"]!).peakNits { t.peakNits = min(t.peakNits, p) }   // before scaling
     t.peakNits *= k
     t.midGreyNits *= k
-    return curveParams(t, live)
+    var c = curveParams(t, live)
+    let boost = 3.5
+    c.gamma = 1 + s.contrast / 250
+    let x = pow(pow((0.5 + 0.055) / 1.055, 2.4), c.gamma), xb = pow(x, boost)
+    c.paperWhite = min(max((t.midGreyNits / c.sdrWhite - c.peak * xb) / (x - xb), 0.01), c.peak)
+    c.pRel = boost
+    return c
 }
 
 func fourcc(_ v: OSType) -> String {

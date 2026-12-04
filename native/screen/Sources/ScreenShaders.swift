@@ -21,6 +21,9 @@ static float3 srgbOetf(float3 l) {
   l = clamp(l, 0.0, 1.0);
   return select(1.055 * pow(l, float3(1.0 / 2.4)) - 0.055, l * 12.92, l <= float3(0.0031308));
 }
+static float3 srgbEotf(float3 v) {
+  return select(pow((v + 0.055) / 1.055, float3(2.4)), v / 12.92, v <= float3(0.04045));
+}
 
 fragment float4 scr_sig(VsOut in [[stage_in]], texture2d<float> cap [[texture(0)]], constant ScrIn &si [[buffer(0)]]) {
   float4 c = cap.read(uint2(in.pos.xy));
@@ -58,22 +61,23 @@ fragment uint mask_fs(MaskOut in [[stage_in]]) {
 
 // ---------------------------------------------------------------- FINAL
 struct ScrProfile {
-  float gamma, paperWhite, pRel, peak;
+  float gamma, paperWhite, pRel, peak;   // see screenCurve in Session.swift
   float saturation, colorMix, wideColor, specPop;
-  float deband, _a, _b, _c;
+  float deband, toe, _b, _c;
 };
 struct ScrU { float2 size; float debandThr; float debandRadius; float showMask; float _a, _b, _c; };
 
 static float3 itmP(float3 signal, float spec, ScrProfile f) {
-  float3 lin = pow(signal, float3(f.gamma));
+  float3 lin = pow(srgbEotf(signal), float3(f.gamma));
   float y709 = luma709(lin);
   float mx = max(lin.r, max(lin.g, lin.b));
   float drive = mix(y709, mx, f.colorMix);
   if (drive <= 1e-6) return lin * f.paperWhite;
   float y = clamp(drive, 0.0, 1.0);
-  float P = f.pRel, om = 1.0 - y;
-  float Lh = 2.0 * y / (sqrt(om * om + 4.0 * y / (P * P)) + om);
-  float base = min(Lh * f.paperWhite, f.peak);
+  // The SDR picture, plus a boost that lifts white to the peak and is next to nothing in the shadows.
+  // The toe keeps near-black deep (SDR's own curve lifts it) and is gone by the first real shadow detail.
+  float yt = y * (y * y / (y * y + f.toe * f.toe));
+  float base = f.paperWhite * yt + max(f.peak - f.paperWhite, 0.0) * pow(y, f.pRel);
   float outDrive = mix(base, f.peak, clamp(spec * y, 0.0, 1.0));
   float3 rgb = lin * (outDrive / drive);
   float yo = luma709(rgb);

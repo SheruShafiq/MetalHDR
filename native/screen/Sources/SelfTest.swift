@@ -32,11 +32,11 @@ enum SelfTest {
         let W = 800, H = 500
         // Capture: four columns of flat colour so neighbourhood effects (deband, spec pop) stay out of it.
         //   x <  200: 50% sRGB grey; 200..400: white; 400..600: HDR white (2.0); >= 600: white
-        func capture(linear: Bool) -> MTLTexture {
+        func capture(linear: Bool, grey: Double = 0.5) -> MTLTexture {
             let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: linear ? .rgba16Float : .bgra8Unorm, width: W, height: H, mipmapped: false)
             d.usage = [.shaderRead]
             let t = gpu.device.makeTexture(descriptor: d)!
-            let grey = 0.5, greyLin = pow((grey + 0.055) / 1.055, 2.4)
+            let greyLin = grey <= 0.04045 ? grey / 12.92 : pow((grey + 0.055) / 1.055, 2.4)
             if linear {
                 var px = [Float16](repeating: 0, count: W * H * 4)
                 for y in 0..<H { for x in 0..<W {
@@ -48,7 +48,7 @@ enum SelfTest {
             } else {
                 var px = [UInt8](repeating: 0, count: W * H * 4)
                 for y in 0..<H { for x in 0..<W {
-                    let v: UInt8 = x < 200 ? 128 : 255
+                    let v: UInt8 = x < 200 ? UInt8((grey * 255).rounded()) : 255
                     let i = (y * W + x) * 4
                     px[i] = v; px[i + 1] = v; px[i + 2] = v; px[i + 3] = 255
                 } }
@@ -89,12 +89,42 @@ enum SelfTest {
         let at2 = render(capture(linear: true), linear: true, profile: prof)
         check(abs(Double(at2(300, 100)[1]) - c.peak) / c.peak < 0.03, "with Specular pop and Deband: flat white still → peak", at2(300, 100))
 
+        // Shadows keep their SDR brightness; highlights rise steadily to the peak.
+        for linear in [true, false] {
+            var last = 0.0, rising = true, shadows: [String] = [], ok = true
+            for i in 1...20 {
+                let grey = (Double(i) / 20 * 255).rounded() / 255
+                let sdr = grey <= 0.04045 ? grey / 12.92 : pow((grey + 0.055) / 1.055, 2.4)
+                let v = Double(render(capture(linear: linear, grey: grey), linear: linear, profile: profFlat)(150, 100)[1])
+                rising = rising && v > last; last = v
+                if grey >= 0.1, grey < 0.45 { ok = ok && v / sdr > 0.85 && v / sdr < 1.06; shadows.append(String(format: "%.2f", v / sdr)) }
+            }
+            check(ok, "\(linear ? "HDR" : "8-bit") capture: shadows as bright as in SDR", shadows)
+            let black = render(capture(linear: linear, grey: 0), linear: linear, profile: profFlat)(150, 100)
+            let near = Double(render(capture(linear: linear, grey: 5 / 255), linear: linear, profile: profFlat)(150, 100)[1]) * 600
+            check(black[1] == 0 && near < 0.2, "\(linear ? "HDR" : "8-bit") capture: black stays 0 and near-black stays deep", near)
+            check(rising, "\(linear ? "HDR" : "8-bit") capture: brighter in, brighter out")
+        }
+
         // Dimming or brightening the screen must not change the picture relative to SDR white.
         for linear in [0.01, 0.1, 1.0] {
             let at = render(capture(linear: true), linear: true, profile: DisplaySession.profile(noSpec, LiveDisplay(linear: linear, edrPotential: 16)))
             let g = Double(at(150, 100)[1]), w = Double(at(300, 100)[1]), want = s.peakNits / fullWhiteNits(s)
             check(abs(g - mid) / mid < 0.03 && abs(w - want) / want < 0.03, "SDR white at \(linear * 600) nits: same grey and white relative to it", [g, w])
         }
+
+        // The overlay goes above a full-screen window that covers the menu bar (Moonlight), and only then.
+        let disp = CGRect(x: 0, y: 0, width: 1728, height: 1117), base = DisplaySession.baseLevel, shield = Int(CGShieldingWindowLevel())
+        func win(_ pid: pid_t, _ layer: Int, _ r: CGRect) -> [String: Any] {
+            [kCGWindowLayer as String: layer, kCGWindowOwnerPID as String: pid, kCGWindowBounds as String: r.dictionaryRepresentation, kCGWindowAlpha as String: 1.0]
+        }
+        func level(_ w: [[String: Any]], front: pid_t = 7, on: Bool = true) -> Int { DisplaySession.overlayLevel(w, display: disp, apps: [front, 0], on: { _ in on }).level }
+        check(level([win(7, shield, disp)]) == shield + 1, "full-screen window above the menu bar: overlay goes above it", level([win(7, shield, disp)]))
+        check(shield + 1 < Int(CGWindowLevelForKey(.cursorWindow)), "…but stays below the cursor")
+        check(level([win(7, 0, disp)]) == base, "normal full-screen window: overlay stays below the menu bar")
+        check(level([win(7, shield, disp)], on: false) == base, "app with HDR off: overlay stays")
+        check(level([win(8, shield, disp)]) == base, "another app's window over the screen: overlay stays")
+        check(level([win(7, 101, CGRect(x: 100, y: 30, width: 300, height: 500))]) == base, "open menu: overlay stays")
 
         // Speed at the display's resolution.
         var timing: [String: Any] = [:]
