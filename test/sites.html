@@ -1,0 +1,35 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>MetalHDR: videos as other sites use them</title>
+<style>
+  body { margin: 0; background: #111; }
+  .row { display: flex; gap: 20px; margin: 20px; align-items: flex-start; }
+  video { display: block; }
+</style>
+</head>
+<body>
+  <!-- A web-component player: the <video> is inside an open shadow root. -->
+  <div class="row"><shadow-player id="sp"></shadow-player></div>
+  <div class="row">
+    <!-- A plain in-flow video, as on most sites. -->
+    <video id="plain" muted loop autoplay playsinline width="480" height="270" src="lowres.webm"></video>
+    <!-- A small preview: not worth processing. -->
+    <video id="small" muted loop autoplay playsinline width="120" height="68" src="lowres.webm"></video>
+    <!-- From another origin without CORS: the page can't read its frames, so neither can we. -->
+    <video id="xorigin" muted loop autoplay playsinline width="320" height="180"></video>
+  </div>
+  <script>
+    customElements.define('shadow-player', class extends HTMLElement {
+      constructor() {
+        super();
+        this.attachShadow({ mode: 'open' }).innerHTML =
+          '<div style="position:relative;width:480px;height:270px"><video muted loop autoplay playsinline src="lowres.webm" style="width:100%;height:100%"></video></div>';
+      }
+    });
+    const other = location.hostname === '127.0.0.1' ? 'localhost' : '127.0.0.1';
+    document.getElementById('xorigin').src = `${location.protocol}//${other}:${location.port}/lowres.webm`;
+  </script>
+</body>
+</html>

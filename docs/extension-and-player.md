@@ -2,12 +2,12 @@
 
 Experimental extras, built from source. Most people want the [MetalHDR menu bar app](../README.md).
 
-The extension adds SDR-to-HDR and super resolution to YouTube in Chrome on Apple silicon
+The extension adds SDR-to-HDR and super resolution to video on any website in Chrome on Apple silicon
 Macs with XDR displays, and includes a player for local video files. It works on the **decoded video frame at source
 resolution**, before the browser scales it to the window:
 
 ```
-YouTube <video> --(requestVideoFrameCallback)--> importExternalTexture (zero-copy, source res)
+<video> --(requestVideoFrameCallback)--> importExternalTexture (zero-copy, source res)
   1. CLEAN    source res   deblock (VSR level) + deband (HDR)          -> rgba16float
   1b. LUM     1/16 res     local brightness map (Specular pop only)    -> r16float
   2a. NEURAL  source res   ArtCNN luma doubler (7 conv passes) -> 2x   -> rgba16float   (if enlarged >= 1.3x)
@@ -125,12 +125,13 @@ Build without installing: `native/player/build.sh`. Tests: `node test/native-pla
 
 1. Open `chrome://extensions` and turn on **Developer mode**.
 2. Click **Load unpacked** and choose the `extension/` folder. After pulling changes, click the extension's reload icon.
-3. Play a YouTube video. The stats overlay in the top-left shows what's running.
+3. Play a video on any website. The stats overlay in the top-left shows what's running.
 
 ## Known limits
 
 - DRM video (Netflix, Disney+, YouTube paid movies) can't be read by any extension. That's by design of Widevine, and this project doesn't try to get around it.
-- On other sites, a `<video>` put into full screen by itself (rather than its container) is composited by Chrome directly, so it shows without processing.
+- Videos smaller than 160×90 are skipped, and so are videos from another site that the page itself isn't allowed to read (no CORS); those show as normal. Videos inside web components (open shadow roots) are found within a few seconds.
+- A `<video>` put into full screen by itself (rather than its container) is composited by Chrome directly, so it shows without processing.
 - HDR (PQ/HLG) videos are passed through to Chrome's native HDR path. VSR doesn't apply to them yet.
 - Without the helper, Chrome doesn't expose the panel's brightness, so it's set by hand. Values above the headroom clip.
 - Seeking a file that plays through the helper restarts ffmpeg (about a quarter of a second); converting HEVC is done by the Media Engine and is lighter than the decode itself.

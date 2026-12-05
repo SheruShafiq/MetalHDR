@@ -299,6 +299,32 @@ try {
   check(st.canvas === 'none' && st.opacity === '1', `PQ source left to Chrome's native HDR path (${JSON.stringify(st)})`);
   await page.close();
 
+  // ------------------------------------------------ any site, not just YouTube
+  console.log('\n# Other sites: plain, shadow-DOM, small and cross-origin videos');
+  page = await openPage(null, 2, `${origin}/sites.html`);
+  await set(page, { ...DEFAULTS });
+  await sleep(3500);   // shadow roots are searched every few seconds
+  const sites = await page.evaluate(() => {
+    const st = (v) => {
+      const c = v.nextElementSibling?.matches?.('canvas.metalhdr-canvas') ? v.nextElementSibling : null;
+      return { canvas: c ? c.style.display : 'none', opacity: getComputedStyle(v).opacity, w: c?.width };
+    };
+    return {
+      plain: st(document.getElementById('plain')),
+      shadow: st(document.getElementById('sp').shadowRoot.querySelector('video')),
+      small: st(document.getElementById('small')),
+      xorigin: st(document.getElementById('xorigin')),
+    };
+  });
+  check(sites.plain.canvas === 'block' && sites.plain.opacity === '0', `plain <video> on any page is processed (${JSON.stringify(sites.plain)})`);
+  check(sites.shadow.canvas === 'block' && sites.shadow.opacity === '0', `video inside a shadow root is processed and hidden (${JSON.stringify(sites.shadow)})`);
+  check(sites.small.canvas === 'none' && sites.small.opacity === '1', `small preview video is left alone (${JSON.stringify(sites.small)})`);
+  check(sites.xorigin.canvas === 'none' && sites.xorigin.opacity === '1', `cross-origin video without CORS stays visible, untouched (${JSON.stringify(sites.xorigin)})`);
+  await page.screenshot({ path: path.join(outDir, 'sites.png') });
+  await page.close();
+  // The cross-origin video's SecurityError is expected, not a GPU error.
+  for (let i = gpuErrors.length - 1; i >= 0; i--) if (/SecurityError|cannot import video frame/.test(gpuErrors[i])) gpuErrors.splice(i, 1);
+
   // ------------------------------------------------ local-file player page
   console.log('\n# MetalHDR Player (extension page)');
   page = await openPage(null, 2, `chrome-extension://${extId}/player.html?test&src=${encodeURIComponent(`${origin}/lowres.webm`)}`);

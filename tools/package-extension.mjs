@@ -14,7 +14,7 @@ const INSTALL = `MetalHDR for Chrome (experimental)
 1. Keep this folder somewhere permanent. Chrome loads the extension from it.
 2. Open chrome://extensions in Chrome and turn on Developer mode (top right).
 3. Click Load unpacked and choose this folder.
-4. Play a YouTube video. Alt+Shift+H turns the effect on and off.
+4. Play a video on any website. Alt+Shift+H turns the effect on and off.
 
 To update, replace the folder's contents and click the reload icon on MetalHDR's card.
 
@@ -31,14 +31,15 @@ for (const kind of ['extension', 'webstore']) {
   for (const f of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) fs.copyFileSync(path.join(root, f), path.join(dir, f));
 
   const mf = path.join(dir, 'manifest.json'), m = JSON.parse(fs.readFileSync(mf, 'utf8'));
-  for (const e of [...m.content_scripts, ...m.web_accessible_resources]) e.matches = e.matches.filter((u) => u.startsWith('https://'));
+  // Released builds have no test hooks.
   if (kind === 'webstore') m.permissions = m.permissions.filter((p) => p !== 'nativeMessaging');
   else fs.writeFileSync(path.join(dir, 'How to install.txt'), INSTALL);
   fs.writeFileSync(mf, JSON.stringify(m, null, 2) + '\n');
 
   const sf = path.join(dir, 'settings.js'), s = fs.readFileSync(sf, 'utf8');
   if (!s.includes('showHud: true')) throw new Error('settings.js: showHud default not found');
-  fs.writeFileSync(sf, s.replace('showHud: true', 'showHud: false'));
+  if (!s.includes('METALHDR_TEST_HOOKS = true')) throw new Error('settings.js: METALHDR_TEST_HOOKS not found');
+  fs.writeFileSync(sf, s.replace('showHud: true', 'showHud: false').replace('METALHDR_TEST_HOOKS = true', 'METALHDR_TEST_HOOKS = false'));
 
   const zip = path.join(dist, `MetalHDR-${kind}-${m.version}.zip`);
   fs.rmSync(zip, { force: true });

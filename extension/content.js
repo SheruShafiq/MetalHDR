@@ -15,17 +15,30 @@
 
   const LOG = '[MetalHDR]';
   // Test hooks: local test pages, and our own player page opened with ?test.
-  const IS_TEST_HOST = location.hostname === 'localhost' || location.hostname === '127.0.0.1'
-    || (location.protocol === 'chrome-extension:' && new URLSearchParams(location.search).has('test'));
+  // Release packages turn them off (tools/package-extension.mjs).
+  const IS_TEST_HOST = METALHDR_TEST_HOOKS && (location.hostname === 'localhost' || location.hostname === '127.0.0.1'
+    || (location.protocol === 'chrome-extension:' && new URLSearchParams(location.search).has('test')));
   let settings = { ...METALHDR_DEFAULTS };
   const sessions = new Map(); // HTMLVideoElement -> Session
+  const MIN_W = 160, MIN_H = 90;  // CSS pixels
 
   // While our canvas shows the picture, the original <video> is made invisible
   // so the compositor doesn't draw the same frame twice. (An attribute plus
   // !important so the site's own inline style writes can't undo it.)
+  const HIDE_CSS = 'video[data-metalhdr-active] { opacity: 0 !important; }';
   const style = document.createElement('style');
-  style.textContent = 'video[data-metalhdr-active] { opacity: 0 !important; }';
+  style.textContent = HIDE_CSS;
   (document.head || document.documentElement).appendChild(style);
+  // A video inside a shadow root isn't reached by the page's style sheet: give the root its own.
+  const styledRoots = new WeakSet();
+  function styleRoot(v) {
+    const root = v.getRootNode();
+    if (!(root instanceof ShadowRoot) || styledRoots.has(root)) return;
+    styledRoots.add(root);
+    const st = document.createElement('style');
+    st.textContent = HIDE_CSS;
+    root.appendChild(st);
+  }
 
   // ---------- GPU (shared by all videos on the page) ----------
   let gpuPromise = null;
@@ -114,6 +127,7 @@
         background: 'rgba(0,0,0,0.6)', padding: '4px 6px', borderRadius: '4px',
         whiteSpace: 'pre', display: 'none',
       });
+      styleRoot(video);
       video.insertAdjacentElement('afterend', this.canvas);
       this.canvas.insertAdjacentElement('afterend', this.hud);
 
@@ -164,10 +178,9 @@
     }
 
     setShown(on) {
-      if (on !== this.shown) {
-        this.shown = on;
-        this.canvas.style.display = on ? 'block' : 'none';
-      }
+      // (refresh() shows the canvas to measure it, so set display even when unchanged.)
+      this.shown = on;
+      this.canvas.style.display = on ? 'block' : 'none';
       const hide = on && settings.hideOriginal;
       if (hide !== this.video.hasAttribute('data-metalhdr-active')) {
         if (hide) this.video.setAttribute('data-metalhdr-active', '');
@@ -208,7 +221,8 @@
       const parent = this.canvas.offsetParent;
       if (!parent) return false;
       const vr = v.getBoundingClientRect();
-      if (vr.width < 2 || vr.height < 2) return false;
+      // Small videos (previews, thumbnails, decorations) aren't worth the GPU time.
+      if (vr.width < MIN_W || vr.height < MIN_H) return false;
       const pr = parent.getBoundingClientRect();
 
       let dx = 0, dy = 0, dw = vr.width, dh = vr.height;
@@ -507,7 +521,8 @@
     }
 
     updateHud() {
-      if (!settings.showHud || this.dead || !this.video.isConnected) { this.hud.style.display = 'none'; return; }
+      const r = this.video.getBoundingClientRect();
+      if (!settings.showHud || this.dead || !this.video.isConnected || r.width < MIN_W || r.height < MIN_H) { this.hud.style.display = 'none'; return; }
       const v = this.video;
       const q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : null;
       const s = this.stats;
@@ -559,13 +574,27 @@
   }
 
   // ---------- Discovery ----------
-  let scanQueued = false;
+  // Every <video> on any site, including ones inside open shadow roots (web-component
+  // players). Walking shadow roots means visiting every element, so it runs at most
+  // every few seconds; the page's own videos are found at once.
+  let scanQueued = false, lastDeep = 0;
+  function shadowVideos() {
+    const out = [];
+    const walk = (root) => {
+      for (const el of root.querySelectorAll('*')) {
+        if (el.shadowRoot) { out.push(...el.shadowRoot.querySelectorAll('video')); walk(el.shadowRoot); }
+      }
+    };
+    walk(document);
+    return out;
+  }
   async function scan() {
     scanQueued = false;
     for (const [v, s] of sessions) {
       if (!v.isConnected) { s.destroy(); sessions.delete(v); }
     }
-    const videos = document.querySelectorAll('video');
+    const videos = [...document.querySelectorAll('video')];
+    if (performance.now() - lastDeep > 3000) { lastDeep = performance.now(); videos.push(...shadowVideos()); }
     if (!videos.length) return;
     let gpu;
     try { gpu = await getGpu(); } catch { return; }
@@ -583,6 +612,8 @@
     setTimeout(scan, 100);
   }
   new MutationObserver(queueScan).observe(document.documentElement, { childList: true, subtree: true });
+  // Mutations inside shadow roots aren't observed; a video starting to play there is found here.
+  setInterval(() => { if (document.visibilityState === 'visible') queueScan(); }, 3000);
 
   // ---------- Settings ----------
   // live: what the MetalHDR Helper reports (macOS brightness, EDR headroom),

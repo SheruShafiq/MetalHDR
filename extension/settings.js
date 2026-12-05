@@ -12,6 +12,9 @@
 // The Chrome Web Store version has no nativeMessaging permission, so no Helper.
 function metalHdrCanUseHelper() { return !!chrome.runtime.getManifest().permissions?.includes('nativeMessaging'); }
 
+// Test hooks for local test pages; release packages set this to false.
+var METALHDR_TEST_HOOKS = true;
+
 var METALHDR_DEFAULTS = Object.freeze({
   enabled: true,
 

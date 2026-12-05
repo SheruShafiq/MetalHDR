@@ -6,7 +6,7 @@ Last updated: 4 December 2026. This covers the MetalHDR app for macOS and the Me
 
 ## Chrome extension
 
-- **Video:** on YouTube pages, the extension reads the picture of the video being played to improve it. This happens on your computer. Nothing is saved or sent.
+- **Video:** on web pages with a video, the extension reads the picture of the video being played to improve it. This happens on your computer. Nothing is saved or sent.
 - **Your files:** videos you open in the extension's player stay on your computer. The player remembers recent files and where you stopped, in Chrome on your computer.
 - **Settings:** your settings are stored with Chrome's sync storage. If you use Chrome sync, Google copies them to your other computers.
 
