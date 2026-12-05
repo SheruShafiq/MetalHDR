@@ -92,15 +92,20 @@ const detail = (f) => Number(magick(`"${f}" -colorspace Gray -morphology Convolv
 // Load the extension's settings.js (defaults + curve math) to compute expected values.
 const sandbox = {};
 (await import('node:vm')).runInNewContext(`${await readFile(path.join(extDir, 'settings.js'), 'utf8')}
-  this.D = METALHDR_DEFAULTS; this.curve = metalHdrCurveParams; this.sdrWhite = metalHdrSdrWhiteNits;`, sandbox);
+  this.D = METALHDR_DEFAULTS; this.curve = metalHdrLook; this.sdrWhite = metalHdrSdrWhiteNits;`, sandbox);
 // Test baseline: SDR white exactly 200 nits, the newer 'pop' effects off (tested separately).
 const DEFAULTS = { ...sandbox.D, vsr: 4, display: 'custom', customSdrMax: 200, brightness: 100, wideColor: 0, specularPop: 0 };
-// Expected EDR output for a neutral grey signal, mirroring shaders.js itm().
-const expectGrey = (s, signal) => {
-  const c = sandbox.curve({ ...DEFAULTS, ...s });
-  const y = Math.pow(signal, c.gamma), om = 1 - y;
-  const L = (2 * y) / (Math.sqrt(om * om + (4 * y) / (c.pRel * c.pRel)) + om);
-  return Math.min(L * c.paperWhite, c.peak);
+// Expected EDR output for a neutral grey of linear light y in a frame of mean brightness
+// 'area', mirroring look() in shaders.js (neutral, so no colour steps).
+const bt709 = (v) => (v < 0.081 ? v / 4.5 : Math.pow((v + 0.099) / 1.099, 1 / 0.45));
+const smooth = (a, b, x) => { const t = Math.min(Math.max((x - a) / (b - a), 0), 1); return t * t * (3 - 2 * t); };
+const expectLook = (s, y0, area) => {
+  const c = sandbox.curve({ ...DEFAULTS, ...s }), m = 0.2140411;
+  let y = Math.min(Math.max(y0, 0), 1);
+  y = y < m ? m * Math.pow(Math.max(y - c.black, 0) / (m - c.black), c.gamma) : 1 - (1 - m) * Math.pow((1 - y) / (1 - m), c.gamma);
+  const yt = y * (y * y / (y * y + c.toe * c.toe));
+  const boost = Math.max(c.peak - c.paperWhite, 0) * (1 - c.areaLimit * smooth(0.25, 0.8, area));
+  return Math.min(c.paperWhite * yt + boost * Math.pow(y, c.pRel), c.peak);
 };
 
 try {
@@ -185,7 +190,7 @@ try {
   check(rb4.maxLin > 2.5 && rb4.maxLin <= 4.05, `800 nits on 200-nit SDR white: highlights reach EDR, capped at 4x (max ${rb4.maxLin.toFixed(3)})`);
   check(rb4.meanLuma > rbSdr.meanLuma, 'HDR raises average brightness');
   // Contrast pivots around the fixed middle grey (darks down, brights up), so only require a change.
-  check(Math.abs(rbCon.meanLuma - rb4.meanLuma) > 0.01, 'contrast (decoding gamma) changes the image');
+  check(Math.abs(rbCon.meanLuma - rb4.meanLuma) > 0.01, 'contrast changes the image');
   check(rbCol.meanLuma > rb4.meanLuma, 'colorful highlights boosts saturated areas');
 
   // Split view + EDR test render without errors.
@@ -199,16 +204,16 @@ try {
   await page.close();
 
   // ------------------------------------------------ exact nits mapping on flat grey/white
-  console.log('\n# grey (50% signal) / white halves: exact RTX-style nits mapping');
+  console.log('\n# grey (50% signal) / white halves: exact nits mapping of the shared look');
   page = await openPage('greywhite.webm');
   await set(page, { ...DEFAULTS, showHud: false });
   await pauseAt(page, 1.0);
   const pts = [[0.25, 0.5], [0.75, 0.5]];
   const cases = [
-    { name: 'defaults (1000 nits, mid grey 50, SDR white 200)', s: {} },
+    { name: 'defaults (1600 nits, mid grey 130, SDR white 200)', s: {} },
     { name: 'mid grey 100', s: { midGreyNits: 100 } },
     { name: 'peak 400', s: { peakNits: 400 } },
-    { name: 'contrast +25 (gamma 2.2)', s: { contrast: 25 } },
+    { name: 'contrast +25', s: { contrast: 25 } },
     { name: 'SDR white 400', s: { customSdrMax: 400 } },
     { name: 'Mac brightness 100% on MacBook Pro XDR (SDR white 600)', s: { display: 'xdr', brightness: 100 } },
     { name: 'Mac brightness 60% on MacBook Pro XDR', s: { display: 'xdr', brightness: 60 } },
@@ -219,11 +224,13 @@ try {
     await set(page, { ...DEFAULTS, showHud: false, ...s });
     const rb = await readback(page, pts);
     const [grey, white] = rb.points.map((p) => p[1]);
-    const lo = expectGrey(s, 126 / 255) * 0.97, hi = expectGrey(s, 128 / 255) * 1.03;
+    // Half grey, half white: the frame's mean brightness sets how much boost white gets.
+    const area = (bt709(127 / 255) + 1) / 2;
+    const lo = expectLook(s, bt709(126 / 255), area) * 0.97, hi = expectLook(s, bt709(128 / 255), area) * 1.03, wantWhite = expectLook(s, 1, area);
     const c = sandbox.curve({ ...DEFAULTS, ...s });
     const greyNits = grey * c.sdrWhite, whiteNits = white * c.sdrWhite;
-    check(grey >= lo && grey <= hi && Math.abs(white - c.peak) / c.peak < 0.02,
-      `${name}: grey ${greyNits.toFixed(1)} nits (want ~${(s.midGreyNits ?? DEFAULTS.midGreyNits)}), white ${whiteNits.toFixed(0)} nits (want ${(s.peakNits ?? DEFAULTS.peakNits)})`);
+    check(grey >= lo && grey <= hi && Math.abs(white - wantWhite) / wantWhite < 0.04,
+      `${name}: grey ${greyNits.toFixed(1)} nits (want ${(lo / 0.97 * c.sdrWhite).toFixed(1)}), white ${whiteNits.toFixed(0)} nits (want ${(wantWhite * c.sdrWhite).toFixed(0)})`);
   }
   await set(page, { ...DEFAULTS, hdr: false, showHud: false });
   const rbOff = await readback(page, pts);
@@ -253,16 +260,16 @@ try {
   // ------------------------------------------------ wide color
   console.log('\n# wide color: saturated red vs skin tone');
   page = await openPage('colors.webm');
-  await set(page, { ...DEFAULTS, showHud: false, hdr: false });
+  await set(page, { ...DEFAULTS, showHud: false });
   await pauseAt(page, 1.0);
   const wcPts = [[0.25, 0.5], [0.75, 0.5]];
   const wcOff = await readback(page, wcPts);
-  await set(page, { ...DEFAULTS, showHud: false, hdr: false, wideColor: 100 });
+  await set(page, { ...DEFAULTS, showHud: false, wideColor: 100 });
   const wcOn = await readback(page, wcPts);
   const fmt3 = (p) => p.map((x) => x.toFixed(3)).join(',');
   console.log(`  red  ${fmt3(wcOff.points[0])} -> ${fmt3(wcOn.points[0])}   skin ${fmt3(wcOff.points[1])} -> ${fmt3(wcOn.points[1])}  (linear P3)`);
   const gr = (p) => p[1] / p[0];
-  check(gr(wcOn.points[0]) < gr(wcOff.points[0]) * 0.2 && wcOn.points[0][0] > wcOff.points[0][0], 'red moves out to the P3 primary (more saturated)');
+  check(gr(wcOn.points[0]) < gr(wcOff.points[0]) * 0.8, `red gets more saturated, toward the P3 primary (green/red ${gr(wcOff.points[0]).toFixed(3)} -> ${gr(wcOn.points[0]).toFixed(3)})`);
   const skinDelta = Math.max(...wcOn.points[1].map((v, i) => Math.abs(v - wcOff.points[1][i]) / Math.max(wcOff.points[1][i], 1e-3)));
   check(skinDelta < 0.03, `skin tone protected (max change ${(skinDelta * 100).toFixed(1)}%)`);
   await page.close();

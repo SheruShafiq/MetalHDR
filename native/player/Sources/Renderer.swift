@@ -23,7 +23,7 @@ struct RenderStats {
     var appleError: String?
     var neuralError: String?
     var neuralMs = 0.0        // the network's own time (CPU wall clock, blocking)
-    var curve: CurveParams?
+    var curve: LookOnDisplay?
 }
 
 // The frame pipeline (see Shaders.swift): [Apple super resolution] -> CLEAN ->
@@ -177,7 +177,7 @@ final class Renderer {
         // 3. LUM (Specular pop).
         let specPop = s.hdr ? Float(s.specularPop / 100) : 0
         let lumT = tex(&lumTex, (iw + 15) / 16, (ih + 15) / 16, .r16Float)
-        if specPop > 0 { pass(cmd, lumT, pLum) { e in e.setFragmentTexture(clean, index: 0) } }
+        if s.hdr { pass(cmd, lumT, pLum) { e in e.setFragmentTexture(clean, index: 0) } }   // Specular pop and the frame's mean brightness
 
         // 4. Upscale to the output size.
         var up: MTLTexture? = nil
@@ -203,12 +203,11 @@ final class Renderer {
         }
 
         // 5. FINAL: sharpen + inverse tone mapping -> target.
-        let cp = curveParams(s, live)
+        let cp = lookFor(s, live)
         st.curve = cp
         var fu = FinalU(outSize: SIMD2(Float(ow), Float(oh)), upscaled: upscale ? 1 : 0,
                         view: ["split": 1, "edr-test": 2][s.view] ?? 0, sharpen: apple ? vsr.appleSharpen : nnOut != nil ? vsr.nnSharpen : vsr.sharpen, hdr: s.hdr ? 1 : 0,
-                        gamma: Float(cp.gamma), paperWhite: Float(cp.paperWhite), pRel: Float(cp.pRel), peak: Float(cp.peak),
-                        saturation: Float(cp.saturation), colorMix: Float(cp.colorMix), wideColor: Float(s.wideColor / 100), specPop: specPop)
+                        gamma: 0, paperWhite: 0, pRel: 0, peak: 0, saturation: 0, colorMix: 0, wideColor: 0, specPop: 0)   // the look's own buffer has these
         pass(cmd, target, pFinal) { e in
             e.setFragmentTexture(clean, index: 0)
             e.setFragmentTexture(up ?? clean, index: 1)
@@ -216,6 +215,9 @@ final class Renderer {
             e.setFragmentTexture(oyT, index: 3); e.setFragmentTexture(ocT, index: 4)
             e.setFragmentBytes(&fu, length: MemoryLayout<FinalU>.stride, index: 0)
             e.setFragmentBytes(&ou, length: MemoryLayout<YuvU>.stride, index: 1)
+            var lk = cp.look
+            lk.specPop = specPop
+            e.setFragmentBytes(&lk, length: MemoryLayout<Look>.stride, index: 2)
         }
         textures.retain(until: cmd)
         stats = st

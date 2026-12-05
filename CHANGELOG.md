@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.3 (2026-12-05)
+
+- A new default look: deeper blacks, brighter small highlights, and colours that are richer without looking oversaturated. White pages and other bright screens stay comfortable.
+- Less GPU work per frame, and MetalHDR no longer queues up frames, so games lose less frame rate.
+- The Chrome extension now looks the same as the app. Its Peak slider stops at 1600 nits, the brightest the XDR display shows.
+- Saturation is gentler: +50 now means 1.5× instead of 1.8×.
+
 ## 0.9.2 (2026-12-05)
 
 - Fixed: colours changed hue at high settings, such as orange turning red. Contrast, Saturation and Wide color now keep every hue.

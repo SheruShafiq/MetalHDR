@@ -181,7 +181,7 @@ final class SettingsWindow: NSObject {
         profileControls.forEach { $0.isEnabled = editable }
         refreshers.forEach { $0() }
         let ds = Displays.read().first { ($0["builtin"] as? Bool) == true } ?? Displays.read().first
-        let c = screenCurve(s, LiveDisplay(linear: ds?["linear"] as? Double, edrPotential: ds?["edrPotential"] as? Double))
+        let c = lookFor(s, LiveDisplay(linear: ds?["linear"] as? Double, edrPotential: ds?["edrPotential"] as? Double))
         readout.stringValue = "HDR follows your screen's brightness; the nits above are for full brightness.\nRight now SDR white ≈ \(Int(c.sdrWhite)) nits and HDR white ≈ \(Int(c.peakNits)) nits.\n"
             + (editable ? "" : "This app uses Default's settings; tick “Own settings” to change them for it alone.\n")
             + "Already-HDR content (HDR video, HDR photos) is left untouched."

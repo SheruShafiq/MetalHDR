@@ -23,11 +23,13 @@ enum SelfTest {
         var s = StoreData.initialDefaults
         s.brightnessAuto = true
         let live = LiveDisplay(linear: 0.5, edrPotential: 16)
-        let c = screenCurve(s, live)
-        let prof = DisplaySession.profile(s, live)
+        let c = lookFor(s, live)
+        // The curve alone, without the bright-area limit (tested on its own below).
+        func flat(_ t: Settings, _ l: LiveDisplay? = nil) -> Look { var f = DisplaySession.profile(t, l ?? live); f.areaLimit = 0; return f }
+        let prof = flat(s)
         var noSpec = s; noSpec.specularPop = 0; noSpec.deband = false
-        let profFlat = DisplaySession.profile(noSpec, live)
-        let off = ScrProfile(gamma: 2.2, paperWhite: 1, pRel: 1, peak: 1, saturation: 1, colorMix: 0, wideColor: 0, specPop: 0, deband: 0)
+        let profFlat = flat(noSpec)
+        let off = Look.off
 
         let W = 800, H = 500
         // Capture: four columns of flat colour so neighbourhood effects (deband, spec pop) stay out of it.
@@ -54,6 +56,15 @@ enum SelfTest {
                 } }
                 t.replace(region: MTLRegionMake2D(0, 0, W, H), mipmapLevel: 0, withBytes: px, bytesPerRow: W * 4)
             }
+            return t
+        }
+        func capture8(_ f: (Int, Int) -> UInt8) -> MTLTexture {
+            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: W, height: H, mipmapped: false)
+            d.usage = [.shaderRead]
+            let t = gpu.device.makeTexture(descriptor: d)!
+            var px = [UInt8](repeating: 255, count: W * H * 4)
+            for y in 0..<H { for x in 0..<W { let v = f(x, y), i = (y * W + x) * 4; px[i] = v; px[i + 1] = v; px[i + 2] = v } }
+            t.replace(region: MTLRegionMake2D(0, 0, W, H), mipmapLevel: 0, withBytes: px, bytesPerRow: W * 4)
             return t
         }
         // Window A (HDR on): 20..780 x 20..480, corner radius 40. Window B (HDR off) in front: 100..300 x 300..480.
@@ -97,14 +108,21 @@ enum SelfTest {
                 let sdr = grey <= 0.04045 ? grey / 12.92 : pow((grey + 0.055) / 1.055, 2.4)
                 let v = Double(render(capture(linear: linear, grey: grey), linear: linear, profile: profFlat)(150, 100)[1])
                 rising = rising && v > last; last = v
-                if grey >= 0.1, grey < 0.45 { ok = ok && v / sdr > 0.85 && v / sdr < 1.06; shadows.append(String(format: "%.2f", v / sdr)) }
+                if grey >= 0.1, grey < 0.45 { ok = ok && v / sdr > 0.65 && v / sdr < 1.06; shadows.append(String(format: "%.2f", v / sdr)) }
             }
-            check(ok, "\(linear ? "HDR" : "8-bit") capture: shadows as bright as in SDR", shadows)
+            check(ok, "\(linear ? "HDR" : "8-bit") capture: shadows close to SDR (a little deeper)", shadows)
             let black = render(capture(linear: linear, grey: 0), linear: linear, profile: profFlat)(150, 100)
             let near = Double(render(capture(linear: linear, grey: 5 / 255), linear: linear, profile: profFlat)(150, 100)[1]) * 600
             check(black[1] == 0 && near < 0.2, "\(linear ? "HDR" : "8-bit") capture: black stays 0 and near-black stays deep", near)
             check(rising, "\(linear ? "HDR" : "8-bit") capture: brighter in, brighter out")
         }
+
+        // A small highlight in a dark scene reaches the peak; a big white area stays comfortable.
+        let real = DisplaySession.profile(noSpec, live)
+        let spot = render(capture8 { x, y in abs(x - 500) < 4 && abs(y - 200) < 4 ? 255 : 20 }, linear: false, profile: real)(500, 200)
+        let page = render(capture8 { _, _ in 255 }, linear: false, profile: real)(500, 200)
+        check(Double(spot[1]) > c.peak * 0.97, "small highlight on dark: peak (\(Int(c.peakNits)) nits)", Double(spot[1]) * 600)
+        check(Double(page[1]) * 600 > 850 && Double(page[1]) * 600 < 1150, "white page: about 1000 nits, not the peak", Double(page[1]) * 600)
 
         // Colours keep their hue at any setting (an orange must not turn red), and stay within the peak.
         func hue(_ c: [Double]) -> Double {   // Oklab hue in degrees, of linear BT.709
@@ -119,7 +137,7 @@ enum SelfTest {
         for (name, base) in [("stock", noSpec), ("everything at max", maxed)] {
             for mix in [0.0, 35, 100] {
                 var t = base; t.colorfulHighlights = mix
-                let pr = DisplaySession.profile(t, live)
+                let pr = flat(t)
                 var shifts: [String] = [], worst = 0.0, top = 0.0
                 for (n, rgb) in colours {
                     let o = render(capture(linear: false, rgb: rgb), linear: false, profile: pr)(150, 100).map(Double.init)
@@ -136,14 +154,14 @@ enum SelfTest {
         var high = noSpec; high.contrast = 50
         let tones = [8, 16, 26, 51, 90, 128, 180, 220, 255].map { code -> (Int, Double, Double) in
             let cap = capture(linear: false, grey: Double(code) / 255)
-            return (code, Double(render(cap, linear: false, profile: profFlat)(150, 100)[1]) * 600, Double(render(cap, linear: false, profile: DisplaySession.profile(high, live))(150, 100)[1]) * 600)
+            return (code, Double(render(cap, linear: false, profile: profFlat)(150, 100)[1]) * 600, Double(render(cap, linear: false, profile: flat(high))(150, 100)[1]) * 600)
         }
         check(tones[0].2 == 0 && tones[3].2 < tones[3].1 * 0.5 && abs(tones[5].2 / tones[5].1 - 1) < 0.05 && tones[6].2 > tones[6].1 * 1.1,
               "Contrast at max: darks darker, near-black 0, middle grey kept, lights lighter", tones.map { String(format: "%d: %.2f → %.2f nits", $0.0, $0.1, $0.2) })
 
         // Dimming or brightening the screen must not change the picture relative to SDR white.
         for linear in [0.01, 0.1, 1.0] {
-            let at = render(capture(linear: true), linear: true, profile: DisplaySession.profile(noSpec, LiveDisplay(linear: linear, edrPotential: 16)))
+            let at = render(capture(linear: true), linear: true, profile: flat(noSpec, LiveDisplay(linear: linear, edrPotential: 16)))
             let g = Double(at(150, 100)[1]), w = Double(at(300, 100)[1]), want = s.peakNits / fullWhiteNits(s)
             check(abs(g - mid) / mid < 0.03 && abs(w - want) / want < 0.03, "SDR white at \(linear * 600) nits: same grey and white relative to it", [g, w])
         }

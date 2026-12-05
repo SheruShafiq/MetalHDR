@@ -82,7 +82,8 @@ enum RenderCLI {
             "appleSupported": AppleScaler.supported,
             "neuralMs": st.neuralMs, "neuralError": st.neuralError ?? NSNull(),
             "gpuMs": sorted.isEmpty ? 0 : sorted[sorted.count / 2],
-            "curve": c.map { ["sdrWhite": $0.sdrWhite, "peakNits": $0.peakNits, "gamma": $0.gamma, "paperWhite": $0.paperWhite, "pRel": $0.pRel, "peak": $0.peak] } ?? NSNull(),
+            "curve": c.map { ["sdrWhite": $0.sdrWhite, "peakNits": $0.peakNits, "gamma": Double($0.look.gamma), "paperWhite": Double($0.look.paperWhite), "pRel": Double($0.look.pRel), "peak": Double($0.look.peak),
+                               "toe": Double($0.look.toe), "black": Double($0.look.black), "saturation": Double($0.look.saturation)] } ?? NSNull(),
             "center": pix(ow / 2, oh / 2), "max": maxV, "meanG": sum / Double(ow * oh),
         ]
         print(jsonString(out))

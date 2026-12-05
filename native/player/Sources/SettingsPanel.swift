@@ -119,7 +119,7 @@ final class SettingsPanel: NSObject {
         let screen = NSScreen.main
         let id = (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.intValue ?? -1
         let d = Displays.read().first { ($0["id"] as? Int) == id }
-        let c = curveParams(s, LiveDisplay(linear: d?["linear"] as? Double, edrPotential: d?["edrPotential"] as? Double))
+        let c = lookFor(s, LiveDisplay(linear: d?["linear"] as? Double, edrPotential: d?["edrPotential"] as? Double))
         readout.stringValue = "SDR white ≈ \(Int(c.sdrWhite)) nits\(s.brightnessAuto && d?["linear"] != nil ? " (from macOS)" : ""); highlights up to \(Int(c.peakNits)) nits.\nKeys: H HDR · S split · V super resolution · U upscaler · I stats · F full screen"
     }
 }

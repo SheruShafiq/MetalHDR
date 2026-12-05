@@ -24,6 +24,7 @@ struct StoreData: Codable, Equatable {
         s.vsr = 0
         s.upscaler = "classic"
         s.peakNits = 1600; s.midGreyNits = 130   // nits at full brightness (600-nit white): greys as in SDR, whites to the panel's peak
+        s.wideColor = 50   // saturated colours reach into Display P3; muted ones and skin barely change
         return s
     }
 

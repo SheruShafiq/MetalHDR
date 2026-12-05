@@ -217,32 +217,90 @@ static float3 toP3(float3 c) {
   float3x3 m = float3x3(float3(0.8224621, 0.0331941, 0.0170827), float3(0.1775380, 0.9668058, 0.0723974), float3(0.0, 0.0, 0.9105199));
   return m * c;
 }
-static float3 wide(float3 lin, float wideColor) {
-  float3 exact = toP3(lin);
-  if (wideColor <= 0.0) return exact;
+// ---------------------------------------------------------------- THE LOOK (shared by the player and system-wide HDR)
+// Linear BT.709 SDR light (1 = SDR white) -> linear extended Display P3 HDR light.
+struct Look {
+  float gamma, paperWhite, pRel, peak;          // tone curve (Settings.swift: makeLook)
+  float saturation, colorMix, wideColor, specPop;
+  float toe, black, areaLimit, deband;
+};
+
+// Oklab, where changing a colour's strength leaves its hue alone (in plain RGB, orange turns red).
+static float3 toOklab(float3 c) {
+  float3 l = float3(dot(c, float3(0.4122214708, 0.5363325363, 0.0514459929)), dot(c, float3(0.2119034982, 0.6806995451, 0.1073969566)), dot(c, float3(0.0883024619, 0.2817188376, 0.6299787005)));
+  l = pow(max(l, 0.0), float3(1.0 / 3.0));
+  return float3(dot(l, float3(0.2104542553, 0.7936177850, -0.0040720468)), dot(l, float3(1.9779984951, -2.4285922050, 0.4505937099)), dot(l, float3(0.0259040371, 0.7827717662, -0.8086757660)));
+}
+static float3 oklabToP3(float3 k, float chroma) {
+  k.yz *= chroma;
+  float3 l = float3(k.x + 0.3963377774 * k.y + 0.2158037573 * k.z, k.x - 0.1055613458 * k.y - 0.0638541728 * k.z, k.x - 0.0894841775 * k.y - 1.2914855480 * k.z);
+  l = l * l * l;
+  return toP3(float3(dot(l, float3(4.0767416621, -3.3077115913, 0.2309699292)), dot(l, float3(-1.2684380046, 2.6097574011, -0.3413193965)), dot(l, float3(-0.0041960863, -0.7034186147, 1.7076147010))));
+}
+
+// Brightness near a pixel, from the 1/16-size luminance map (for Specular pop).
+static float nearLight(texture2d<float> lumT, float2 uv) {
+  constexpr sampler s(filter::linear, address::clamp_to_edge);
+  float2 o = 1.0 / float2(lumT.get_width(), lumT.get_height());
+  return (2.0 * lumT.sample(s, uv).r + lumT.sample(s, uv + float2(o.x, 0)).r + lumT.sample(s, uv - float2(o.x, 0)).r
+        + lumT.sample(s, uv + float2(0, o.y)).r + lumT.sample(s, uv - float2(0, o.y)).r) / 6.0;
+}
+
+// Averages blocks of a luminance map: 1/16 map -> smaller -> 1x1 (the whole picture's mean,
+// which sets how much highlight boost a bright screen gets, evenly, so no halos).
+fragment float4 lum_down(VsOut in [[stage_in]], texture2d<float> src [[texture(0)]], constant uint2 &block [[buffer(0)]]) {
+  uint2 b = uint2(in.pos.xy) * block, sz = uint2(src.get_width(), src.get_height());
+  float acc = 0.0; float n = 0.0;
+  for (uint j = 0; j < block.y; j++) for (uint i = 0; i < block.x; i++) {
+    uint2 q = b + uint2(i, j);
+    if (q.x < sz.x && q.y < sz.y) { acc += src.read(q).r; n += 1.0; }
+  }
+  return float4(acc / max(n, 1.0), 0.0, 0.0, 1.0);
+}
+
+static float3 look(float3 lin, float spec, float area, Look f) {
   float mx = max(lin.r, max(lin.g, lin.b)), mn = min(lin.r, min(lin.g, lin.b));
-  float sat = mx > 1e-6 ? (mx - mn) / mx : 0.0;
-  float warm = (lin.r >= lin.g && lin.g >= lin.b) ? 1.0 : 0.0;
-  float t = (lin.g - lin.b) / max(lin.r - lin.b, 1e-6);
-  float skin = warm * smoothstep(0.1, 0.3, t) * (1.0 - smoothstep(0.55, 0.75, t)) * (1.0 - smoothstep(0.6, 0.95, sat));
-  return mix(exact, lin, wideColor * sat * sat * (1.0 - 0.8 * skin));
-}
-static float3 itm(float3 signal, float spec, constant FinalU &fu) {
-  float3 lin = pow(signal, float3(fu.gamma));
-  float y709 = luma709(lin);
-  float mx = max(lin.r, max(lin.g, lin.b));
-  float drive = mix(y709, mx, fu.colorMix);
-  if (drive <= 1e-6) return lin * fu.paperWhite;
+  float drive = mix(luma709(lin), mx, f.colorMix);
+  if (drive <= 1e-6) return float3(0.0);
+  // Contrast: brightness only, pivoting on 50% grey. Darks go down (the darkest to 0), lights go up.
+  const float m = 0.2140411;
   float y = clamp(drive, 0.0, 1.0);
-  float P = fu.pRel, om = 1.0 - y;
-  float Lh = 2.0 * y / (sqrt(om * om + 4.0 * y / (P * P)) + om);
-  float base = min(Lh * fu.paperWhite, fu.peak);
-  float outDrive = mix(base, fu.peak, clamp(spec * y, 0.0, 1.0));
-  float3 rgb = lin * (outDrive / drive);
-  float yo = luma709(rgb);
-  rgb = float3(yo) + (rgb - float3(yo)) * fu.saturation;
-  return max(rgb, float3(0.0));
+  y = y < m ? m * pow(max(y - f.black, 0.0) / (m - f.black), f.gamma) : 1.0 - (1.0 - m) * pow((1.0 - y) / (1.0 - m), f.gamma);
+  if (y <= 0.0) return float3(0.0);
+  // The SDR picture, plus a boost that lifts white to the peak and is next to nothing in the shadows.
+  // The toe keeps near-black deep (SDR's own curve lifts it). Small highlights get the whole boost;
+  // a bright screen (a white page) less, so it glows instead of glaring. area = the picture's mean.
+  float yt = y * (y * y / (y * y + f.toe * f.toe));
+  float boost = max(f.peak - f.paperWhite, 0.0) * (1.0 - f.areaLimit * smoothstep(0.25, 0.8, area));
+  float base = f.paperWhite * yt + boost * pow(y, f.pRel);
+  float outDrive = mix(base, max(base, f.paperWhite + boost), clamp(spec * y, 0.0, 1.0));   // pop up to what white gets
+  // Colour: muted colours gain a little (vibrance), saturated ones reach into Display P3
+  // (Wide color), skin is mostly spared, and near-white highlights stay clean.
+  float3 lab = toOklab(lin);
+  float C = length(lab.yz) / max(lab.x, 1e-4);
+  float sat = (mx - mn) / mx;
+  float t = (lin.g - lin.b) / max(lin.r - lin.b, 1e-6);
+  float warm = (lin.r >= lin.g && lin.g >= lin.b) ? 1.0 : 0.0;
+  float skin = warm * smoothstep(0.1, 0.3, t) * (1.0 - smoothstep(0.55, 0.75, t)) * (1.0 - smoothstep(0.6, 0.95, sat));
+  float gain = (1.0 + 0.14 * (1.0 - smoothstep(0.02, 0.35, C)) * (1.0 - 0.6 * skin)) * (1.0 + 0.3 * f.wideColor * sat * sat * (1.0 - 0.8 * skin));
+  gain = 1.0 + (gain - 1.0) * (1.0 - 0.5 * smoothstep(0.6, 1.0, y));
+  float chroma = f.saturation * gain;
+  float3 p3 = oklabToP3(lab, chroma);
+  if (chroma > 1.0 && min(p3.r, min(p3.g, p3.b)) < 0.0) {   // more than the screen can show: the most it can, same hue
+    float3 p1 = oklabToP3(lab, 1.0);
+    float lo = 1.0, hi = chroma, below = min(p3.r, min(p3.g, p3.b)), above = max(min(p1.r, min(p1.g, p1.b)), 0.0);
+    for (int i = 0; i < 6; i++) {
+      float c = 0.5 * (lo + hi);
+      float3 q = oklabToP3(lab, c);
+      float v = min(q.r, min(q.g, q.b));
+      if (v < 0.0) { hi = c; below = v; } else { lo = c; above = v; }
+    }
+    p3 = oklabToP3(lab, mix(lo, hi, above / (above - below)));
+  }
+  p3 = max(p3, 0.0) * (outDrive / drive);
+  return p3 * min(1.0, f.peak / max(max(p3.r, max(p3.g, p3.b)), 1e-6));   // dim rather than clip, which would change the hue
 }
+
 
 // ---------------------------------------------------------------- neural upscaler I/O
 struct NnU { float2 srcSize; float gain; float _p; };
@@ -274,7 +332,7 @@ fragment float4 nnmerge(VsOut in [[stage_in]], texture2d<float> net [[texture(0)
 fragment float4 final_(VsOut in [[stage_in]],
                        texture2d<float> cleanTex [[texture(0)]], texture2d<float> upTex [[texture(1)]],
                        texture2d<float> lumTex [[texture(2)]], texture2d<float> origY [[texture(3)]], texture2d<float> origC [[texture(4)]],
-                       constant FinalU &fu [[buffer(0)]], constant YuvU &ou [[buffer(1)]]) {
+                       constant FinalU &fu [[buffer(0)]], constant YuvU &ou [[buffer(1)]], constant Look &lk [[buffer(2)]]) {
   constexpr sampler s(filter::linear, address::clamp_to_edge);
   int2 p = int2(in.pos.xy);
   float2 uv = in.pos.xy / fu.outSize;
@@ -308,21 +366,19 @@ fragment float4 final_(VsOut in [[stage_in]],
   }
 
   float3 sig = clamp(g, 0.0, 1.0);
-  float3 lin;
+  float3 lin = bt709InvOetf(sig);
+  float3 outP3;
   if (fu.hdr > 0.5) {
-    float spec = 0.0;
-    if (fu.specPop > 0.0) {
-      float2 o = 1.0 / float2(lumTex.get_width(), lumTex.get_height());
-      float m = (2.0 * lumTex.sample(s, uv).r + lumTex.sample(s, uv + float2(o.x, 0)).r + lumTex.sample(s, uv - float2(o.x, 0)).r
-               + lumTex.sample(s, uv + float2(0, o.y)).r + lumTex.sample(s, uv - float2(0, o.y)).r) / 6.0;
-      float pl = luma709(bt709InvOetf(sig));
-      spec = fu.specPop * smoothstep(1.3, 4.0, pl / max(m, 0.005)) * smoothstep(0.2, 0.6, pl);
-    }
-    lin = itm(sig, spec, fu);
+    float pl = luma709(lin);
+    float spec = lk.specPop > 0.0 ? lk.specPop * smoothstep(1.3, 4.0, pl / max(nearLight(lumTex, uv), 0.005)) * smoothstep(0.2, 0.6, pl) : 0.0;
+    // The frame's mean brightness, from a grid over the luminance map.
+    float mean = 0.0;
+    for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) mean += lumTex.sample(s, (float2(i, j) + 0.5) / 4.0).r;
+    outP3 = look(lin, spec, mean / 16.0, lk);
   } else {
-    lin = bt709InvOetf(sig);
+    outP3 = toP3(lin);
   }
-  if (fu.view == 2.0 && uv.x > 0.85) lin = float3(exp2(floor(uv.y * 5.0)));
-  return float4(wide(lin, fu.wideColor), 1.0); // linear extended Display P3
+  if (fu.view == 2.0 && uv.x > 0.85) outP3 = float3(exp2(floor(uv.y * 5.0)));
+  return float4(outP3, 1.0); // linear extended Display P3
 }
 """#

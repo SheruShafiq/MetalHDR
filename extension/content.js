@@ -133,7 +133,7 @@
       const ub = (size) => device.createBuffer({ size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
       this.ubClean = ub(32);
       this.ubUp = ub(16);
-      this.ubFinal = ub(64);
+      this.ubFinal = ub(80);
       this.ubLum = ub(16);
       this.ubNn = ub(16);
       this.nn = null;          // neural runner (own feature textures)
@@ -387,25 +387,29 @@
       if (upscale) {
         device.queue.writeBuffer(this.ubUp, 0, new Float32Array([sw, sh, ow, oh]));
       }
-      const f = new DataView(new ArrayBuffer(64));
+      const f = new DataView(new ArrayBuffer(80));
       f.setFloat32(0, ow, true); f.setFloat32(4, oh, true);
       f.setUint32(8, upscale ? 1 : 0, true);
       f.setUint32(12, { normal: 0, split: 1, 'edr-test': 2 }[settings.view] ?? 0, true);
       f.setFloat32(16, neural ? vsr.nnSharpen : vsr.sharpen, true);
       f.setUint32(20, settings.hdr ? 1 : 0, true);
-      const cp = curveParams();
-      f.setFloat32(24, cp.gamma, true);
-      f.setFloat32(28, cp.paperWhite, true);
-      f.setFloat32(32, cp.pRel, true);
-      f.setFloat32(36, cp.peak, true);
-      f.setFloat32(40, cp.saturation, true);
-      f.setFloat32(44, cp.colorMix, true);
+      const lk = curveParams();
+      f.setFloat32(24, lk.gamma, true);
+      f.setFloat32(28, lk.paperWhite, true);
+      f.setFloat32(32, lk.pRel, true);
+      f.setFloat32(36, lk.peak, true);
+      f.setFloat32(40, lk.saturation, true);
+      f.setFloat32(44, lk.colorMix, true);
       f.setUint32(48, raw ? 1 : 0, true);
-      f.setFloat32(52, settings.wideColor / 100, true);
-      const specPop = settings.hdr ? settings.specularPop / 100 : 0;
+      f.setFloat32(52, lk.wideColor, true);
+      const specPop = settings.hdr ? lk.specPop : 0;
       f.setFloat32(56, specPop, true);
+      f.setFloat32(60, lk.toe, true);
+      f.setFloat32(64, lk.black, true);
+      f.setFloat32(68, lk.areaLimit, true);
       device.queue.writeBuffer(this.ubFinal, 0, f.buffer);
-      if (specPop > 0) device.queue.writeBuffer(this.ubLum, 0, new Float32Array([sw, sh, raw ? 1 : 0, 0]));
+      const useLum = settings.hdr;   // Specular pop and the frame's mean brightness
+      if (useLum) device.queue.writeBuffer(this.ubLum, 0, new Float32Array([sw, sh, raw ? 1 : 0, 0]));
 
       const enc = device.createCommandEncoder();
       const draw = (pipeline, bind, view) => {
@@ -428,7 +432,7 @@
       }), this.cleanView);
 
       // 1b. local brightness map (1/16 res), only when Specular pop is on
-      if (specPop > 0) draw(pipelines.lum, this.lumBind, this.lumView);
+      if (useLum) draw(pipelines.lum, this.lumBind, this.lumView);
 
       // 2. upscale (output res)
       if (neural) {
@@ -450,7 +454,7 @@
           { binding: 2, resource: this.cleanView },
           { binding: 3, resource: upscale ? this.upView : this.gpu.dummyView },
           { binding: 4, resource: { buffer: this.ubFinal } },
-          { binding: 5, resource: specPop > 0 ? this.lumView : this.gpu.dummyView },
+          { binding: 5, resource: useLum ? this.lumView : this.gpu.dummyView },
         ],
       }), canvasTex.createView());
 
@@ -591,7 +595,7 @@
     const d = liveDisplay();
     // The window can move to another display, so the cache is keyed by it.
     const key = d ? `${d.id}:${d.linear}:${d.edrPotential}` : '';
-    if (!curveCache || key !== curveKey) { curveCache = metalHdrCurveParams(settings, d); curveKey = key; }
+    if (!curveCache || key !== curveKey) { curveCache = metalHdrLook(settings, d); curveKey = key; }
     return curveCache;
   }
   function brightnessLine() {
@@ -615,7 +619,9 @@
     for (const s of sessions.values()) s.refresh();
   }
   chrome.storage.sync.get(METALHDR_DEFAULTS, (stored) => {
-    settings = { ...METALHDR_DEFAULTS, ...stored };
+    const m = metalHdrMigrate(stored);
+    if (m) chrome.storage.sync.set(m);
+    settings = { ...METALHDR_DEFAULTS, ...stored, ...(m ?? {}) };
     curveCache = null;
     scan();
   });

@@ -1,11 +1,10 @@
 // Shared by the content script and the popup. One global profile.
 //
-// HDR controls follow NVIDIA RTX HDR's semantics (community-measured; NVIDIA
-// doesn't document them):
-//   Peak brightness  nits of SDR white after expansion (the brightest highlight)
-//   Middle grey      nits of a 50% SDR signal. Default 50 => ~200 nit paper white
-//   Contrast         decoding gamma: 0 => 2.0, +25 => 2.2, +50 => 2.4, -50 => 1.6
-//   Saturation       0 = RTX default (slightly oversaturated), -25 = neutral
+// HDR controls mean the same as in the MetalHDR app (same look, see metalHdrLook):
+//   Peak brightness  nits of the brightest highlight, at full screen brightness
+//   Middle grey      nits of a 50% SDR grey, at full screen brightness (130 = as in SDR)
+//   Contrast         light against dark around middle grey; colours keep their hue
+//   Saturation       colour strength in Oklab (hue kept); 0 = none extra
 // macOS EDR is relative to the current SDR white, so nits are converted using
 // the current SDR white: read live from macOS by the MetalHDR Helper
 // ('brightnessAuto'), or from 'brightness' (where the user says the macOS
@@ -18,16 +17,16 @@ var METALHDR_DEFAULTS = Object.freeze({
 
   // RTX Video HDR
   hdr: true,
-  peakNits: 1000,       // 400..1600 (XDR: 1000 sustained full-screen, 1600 peak)
-  midGreyNits: 50,      // 10..100
-  contrast: 0,          // -50..50
-  saturation: 0,        // -50..50
+  peakNits: 1600,       // 400..1600, at full screen brightness (scales with it, like the app)
+  midGreyNits: 130,     // 10..200, at full screen brightness: 130 = greys as in SDR
+  contrast: 0,          // -50..50; 0 is already a little deeper than SDR
+  saturation: 0,        // -50..50; 0 = no extra (Wide color and vibrance still apply)
   brightnessAuto: true, // extra: follow the real macOS brightness (needs the MetalHDR Helper)
   brightness: 60,       // extra: where the macOS brightness slider is, 0..100 % (manual / no helper)
   display: 'xdr',       // extra: key of METALHDR_DISPLAYS
   customSdrMax: 600,    // extra: SDR white at 100% brightness for display 'custom'
   colorfulHighlights: 35, // extra: 0 = expand by luminance only, 100 = by brightest channel
-  wideColor: 30,        // extra: Rec.709 -> P3 gamut expansion of saturated colours, 0..100
+  wideColor: 50,        // extra: saturated colours reach into Display P3, 0..100
   specularPop: 30,      // extra: push small bright details (glints, lights) toward peak, 0..100
   deband: true,         // extra
 
@@ -39,6 +38,7 @@ var METALHDR_DEFAULTS = Object.freeze({
   view: 'normal',       // 'normal' | 'split' | 'edr-test'
   showHud: true,
   hideOriginal: true,
+  lookVersion: 2,       // settings from before the shared look (0.9.3) are moved over once
 });
 
 // Per-quality VSR parameters. Higher levels clean compression artifacts harder
@@ -115,38 +115,40 @@ var METALHDR_NEURAL_MIN = 1.3;
 // ~1.7 ms at 480p, 3.5 ms at 720p, 7.6 ms at 1080p); larger ones use classic.
 var METALHDR_NEURAL_MAX_PIXELS = 1920 * 1088;
 
-// Turn the user-facing HDR settings into shader parameters (all in EDR units,
-// 1.0 = current SDR white).
-//
-// Curve (see shaders.js itm): out = w * L(y; P/w), an inverse extended
-// Reinhard that is ~linear for small y and reaches exactly 'peak' at y = 1.
-// 'w' (effective paper white) is solved so a 50% SDR signal lands exactly on
-// the requested middle-grey nits.
-function metalHdrCurveParams(s, live = null) {
-  const gamma = 2.0 + (s.contrast / 25) * 0.2;
+
+// Settings saved before 0.9.3 used the old curve's meanings (Middle grey in fixed nits,
+// Contrast as a decoding gamma, Saturation +25 built in). Move them to the new defaults once.
+function metalHdrMigrate(stored) {
+  if (stored.lookVersion === 2) return null;
+  return { lookVersion: 2, peakNits: 1600, midGreyNits: 130, contrast: 0, saturation: 0, wideColor: 50 };
+}
+
+// The shared look (native/player/Sources/Shaders.swift look(), Settings.swift makeLook()):
+// parameters in EDR units (1.0 = current SDR white). The nits settings are what you get at
+// full screen brightness and scale down with it, as in the app.
+function metalHdrLook(s, live = null) {
+  const d = METALHDR_DISPLAYS[s.display] ?? METALHDR_DISPLAYS.xdr;
+  const full = d.sdrMax ?? s.customSdrMax;
   const sdrWhite = metalHdrSdrWhiteNits(s, live);
-  // Never ask for more than the panel can show (XDR: 1600 nits, and macOS's
-  // EDR headroom limit when the helper reports it).
-  const panelPeak = (METALHDR_DISPLAYS[s.display] ?? METALHDR_DISPLAYS.xdr).peakNits;
-  const peakNits = panelPeak ? Math.min(s.peakNits, panelPeak) : s.peakNits;
-  let peak = peakNits / sdrWhite;
+  const peakNits = d.peakNits ? Math.min(s.peakNits, d.peakNits) : s.peakNits;
+  let peak = peakNits / full;
   if (live && live.edrPotential > 1) peak = Math.min(peak, live.edrPotential);
-  const mid = s.midGreyNits / sdrWhite;
-  const yMid = Math.pow(0.5, gamma);
-  const L = (y, P) => { const om = 1 - y; return (2 * y) / (Math.sqrt(om * om + (4 * y) / (P * P)) + om); };
-  const f = (w) => w * L(yMid, Math.max(peak / w, 1.0001));
-  let lo = 1e-4, hi = Math.max(peak, 1e-3);
-  if (f(hi) <= mid) lo = hi;
-  else for (let i = 0; i < 50; i++) { const m = (lo + hi) / 2; if (f(m) < mid) lo = m; else hi = m; }
-  const w = lo;
+  const midGrey = s.midGreyNits / full;
+  const srgbToLin = (v) => (v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4));
+  const c = s.contrast + 5, boost = 3.5;   // Contrast 0 = a little deeper than SDR
+  const gamma = 1 + c / (c > 0 ? 80 : 250);
+  const x = srgbToLin(0.5), xb = Math.pow(x, boost);
+  const paperWhite = Math.min(Math.max((midGrey - peak * xb) / (x - xb), 0.01), peak);
   return {
-    sdrWhite,                             // nits, for display
-    peakNits: peak * sdrWhite,            // nits actually targeted (after the panel cap)
-    gamma,
-    paperWhite: w,                        // EDR value of SDR white before highlight expansion
-    pRel: Math.max(peak / w, 1.0001),     // expansion ratio at SDR white
-    peak,                                 // EDR cap
-    saturation: 1 + (s.saturation + 25) / 150,
+    sdrWhite,                        // nits, for display
+    peakNits: peak * sdrWhite,       // nits actually targeted
+    gamma, paperWhite, pRel: boost, peak,
+    saturation: s.saturation >= 0 ? 1 + s.saturation / 100 : 1 + s.saturation / 50,
     colorMix: s.colorfulHighlights / 100,
+    wideColor: s.wideColor / 100,
+    specPop: s.specularPop / 100,
+    toe: 0.214 * Math.pow(0.0035 / 0.214, gamma),
+    black: srgbToLin((16 / 255) * Math.max(c, 0) / 50),
+    areaLimit: 0.55,
   };
 }

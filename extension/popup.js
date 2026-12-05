@@ -31,7 +31,7 @@ function showSdrWhite() {
   $('brightness').disabled = !!auto;
   if (auto) $('brightnessVal').textContent = `${Math.round(d.brightness * 100)}%`;
   $('brightnessHint').textContent = auto ? 'Following your Mac\'s brightness.' : 'Set it to where your Mac\'s brightness slider is (Control Center).';
-  const cp = metalHdrCurveParams(s, d);
+  const cp = metalHdrLook(s, d);
   $('sdrWhiteInfo').textContent = `SDR white ≈ ${Math.round(cp.sdrWhite)} nits; highlights up to ${Math.round(cp.peakNits)} nits.`;
   $('customRow').style.display = s.display === 'custom' ? '' : 'none';
   $('helperInfo').textContent = !metalHdrCanUseHelper() ? '' : live?.connected
@@ -56,7 +56,11 @@ function show(s) {
 
 if (!metalHdrCanUseHelper()) $('brightnessAuto').closest('label').style.display = 'none';
 
-const load = () => chrome.storage.sync.get(METALHDR_DEFAULTS, show);
+const load = () => chrome.storage.sync.get(METALHDR_DEFAULTS, (stored) => {
+  const m = metalHdrMigrate(stored);
+  if (m) set(m);
+  show({ ...stored, ...(m ?? {}) });
+});
 load();
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'session' && changes.metalHdrLive) { live = changes.metalHdrLive.newValue ?? null; showSdrWhite(); }

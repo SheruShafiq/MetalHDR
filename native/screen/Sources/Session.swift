@@ -6,20 +6,15 @@ import QuartzCore
 import ScreenCaptureKit
 
 struct MaskRect { var r: SIMD4<Float>; var idx: UInt32; var radius: Float; var pad = SIMD2<Float>(0, 0) }
-struct ScrProfile {
-    var gamma: Float, paperWhite: Float, pRel: Float, peak: Float
-    var saturation: Float, colorMix: Float, wideColor: Float, specPop: Float
-    var deband: Float, toe: Float = 0, black: Float = 0, c: Float = 0
-}
-struct ScrU { var size: SIMD2<Float>; var debandThr: Float; var debandRadius: Float; var showMask: Float; var a: Float = 0, b: Float = 0, c: Float = 0 }
-struct ScrIn { var linearInput: Float; var a: Float = 0, b: Float = 0, c: Float = 0 }
+typealias ScrProfile = Look
+struct ScrU { var size: SIMD2<Float>; var debandThr: Float; var debandRadius: Float; var showMask: Float; var linearInput: Float = 0, b: Float = 0, c: Float = 0 }
 
 // GPU state shared by every display.
 final class ScreenGPU {
     static let shared = try! ScreenGPU()
     let device: MTLDevice
     let queue: MTLCommandQueue
-    let pSig, pLum, pMask, pFinal: MTLRenderPipelineState
+    let pLum, pDown, pMask, pFinal: MTLRenderPipelineState
     var cache: CVMetalTextureCache?
 
     init() throws {
@@ -33,8 +28,8 @@ final class ScreenGPU {
             p.colorAttachments[0].pixelFormat = fmt
             return try d.makeRenderPipelineState(descriptor: p)
         }
-        pSig = try pipe("vs", "scr_sig", .rgba16Float)
-        pLum = try pipe("vs", "lum", .r16Float)
+        pLum = try pipe("vs", "scr_lum", .r16Float)
+        pDown = try pipe("vs", "lum_down", .r32Float)
         pMask = try pipe("mask_vs", "mask_fs", .r8Uint)
         pFinal = try pipe("vs", "scr_final", .rgba16Float)
         CVMetalTextureCacheCreate(nil, nil, d, nil, &cache)
@@ -175,8 +170,14 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private let pipeline = ScreenPipeline()
 
+    // At most one frame on the GPU: a game keeps the GPU busy, and queueing frames
+    // behind it would add delay and take more of its time. The newest capture waits
+    // instead and replaces older ones.
+    private var inFlight = false, pending: CVPixelBuffer?, shownEmpty = false
+
     private func render(_ pb: CVPixelBuffer) {
         lastPB = pb
+        if inFlight { pending = pb; return }
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
         let pf = CVPixelBufferGetPixelFormatType(pb)
         let (mtlFmt, linear): (MTLPixelFormat, Bool)
@@ -196,11 +197,20 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
         let (rects, profiles, onCount) = buildMask(w: w, h: h)
         maskMs = maskMs * 0.9 + (CACurrentMediaTime() - t0) * 1000 * 0.1
 
+        // Nothing to show, and the overlay is already empty: nothing to do.
+        let empty = onCount == 0 && !showMask
+        if empty && shownEmpty { return }
         guard let drawable = metalLayer.nextDrawable(), let cmd = gpu.queue.makeCommandBuffer() else { return }
         pipeline.encode(cap: capT, linear: linear, rects: rects, profiles: profiles, active: onCount > 0, showMask: showMask, target: drawable.texture, cmd: cmd)
+        shownEmpty = empty
+        inFlight = true
         cmd.addCompletedHandler { [weak self] c in
             guard let self else { return }
-            self.gpuMs = self.gpuMs * 0.9 + (c.gpuEndTime - c.gpuStartTime) * 1000 * 0.1
+            self.queue.async {
+                self.gpuMs = self.gpuMs * 0.9 + (c.gpuEndTime - c.gpuStartTime) * 1000 * 0.1
+                self.inFlight = false
+                if let next = self.pending { self.pending = nil; self.render(next) }
+            }
         }
         cmd.present(drawable)
         cmd.commit()
@@ -245,7 +255,7 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func buildMask(w: Int, h: Int) -> ([MaskRect], [ScrProfile], Int) {
         let d = Store.shared.data
-        var profiles = [ScrProfile(gamma: 2.2, paperWhite: 1, pRel: 1, peak: 1, saturation: 1, colorMix: 0, wideColor: 0, specPop: 0, deband: 0)]
+        var profiles = [Look.off]
         guard d.master else { return ([], profiles, 0) }
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return ([], profiles, 0) }
         let want = DisplaySession.overlayLevel(list, display: pointBounds, apps: [Engine.shared.frontPID, raisedFor]) { pid in
@@ -293,41 +303,8 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
         return (on > 0 ? rects : [], profiles, on)
     }
 
-    func profile(_ s: Settings) -> ScrProfile { DisplaySession.profile(s, live) }
-    static func profile(_ s: Settings, _ live: LiveDisplay?) -> ScrProfile {
-        let c = screenCurve(s, live)
-        guard s.hdr else { return ScrProfile(gamma: 1, paperWhite: 1, pRel: 1, peak: 1, saturation: 1, colorMix: 0, wideColor: 0, specPop: 0, deband: 0) }
-        return ScrProfile(gamma: Float(c.gamma), paperWhite: Float(c.paperWhite), pRel: Float(c.pRel), peak: Float(c.peak),
-                          saturation: Float(c.saturation), colorMix: Float(c.colorMix), wideColor: Float(s.wideColor / 100),
-                          specPop: Float(s.specularPop / 100), deband: s.deband ? 1 : 0,
-                          toe: Float(0.214 * pow(0.0035 / 0.214, c.gamma)), black: Float(srgbToLinear(16 / 255 * max(s.contrast, 0) / 50)))
-    }
-}
-
-// HDR follows the screen's brightness: the nits settings are what you get with the
-// screen at full brightness, and scale down with it, so dimming the screen dims HDR
-// equally. (The player keeps absolute nits.)
-func fullWhiteNits(_ s: Settings) -> Double { (displayModels[s.display] ?? displayModels["xdr"]!).sdrMax ?? s.customSdrMax }
-func srgbToLinear(_ v: Double) -> Double { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
-// The curve, on linear SDR light x (1 = SDR white), in shader terms:
-//   x' = x, parted around 50% grey by gamma        contrast (1 = as in SDR); the darkest go to 0
-//   out = paperWhite toe(x') + (peak - paperWhite) x' ^ pRel
-// paperWhite is solved so that 50% grey lands on the middle grey setting. With the stock
-// settings it's 1 to within a few percent, so shadows look as they do in SDR.
-// The toe darkens only near-black (under about 4 nits at full brightness).
-func screenCurve(_ s: Settings, _ live: LiveDisplay?) -> CurveParams {
-    var t = s
-    let k = sdrWhiteNits(s, live) / fullWhiteNits(s)
-    if let p = (displayModels[s.display] ?? displayModels["xdr"]!).peakNits { t.peakNits = min(t.peakNits, p) }   // before scaling
-    t.peakNits *= k
-    t.midGreyNits *= k
-    var c = curveParams(t, live)
-    let boost = 3.5
-    c.gamma = 1 + s.contrast / (s.contrast > 0 ? 80 : 250)
-    let x = srgbToLinear(0.5), xb = pow(x, boost)
-    c.paperWhite = min(max((t.midGreyNits / c.sdrWhite - c.peak * xb) / (x - xb), 0.01), c.peak)
-    c.pRel = boost
-    return c
+    func profile(_ s: Settings) -> Look { DisplaySession.profile(s, live) }
+    static func profile(_ s: Settings, _ live: LiveDisplay?) -> Look { lookFor(s, live).look }
 }
 
 func fourcc(_ v: OSType) -> String {
@@ -339,7 +316,7 @@ func fourcc(_ v: OSType) -> String {
 // capture so tests can run it on synthetic frames.
 final class ScreenPipeline {
     private let gpu = ScreenGPU.shared
-    private var sigTex, lumTex, maskTex: MTLTexture?
+    private var lumTex, blockTex, meanTex, maskTex: MTLTexture?
 
     private func tex(_ t: inout MTLTexture?, _ w: Int, _ h: Int, _ f: MTLPixelFormat) -> MTLTexture {
         if let t, t.width == w, t.height == h { return t }
@@ -351,9 +328,9 @@ final class ScreenPipeline {
 
     func encode(cap: MTLTexture, linear: Bool, rects: [MaskRect], profiles: [ScrProfile], active: Bool, showMask: Bool, target: MTLTexture, cmd: MTLCommandBuffer) {
         let w = cap.width, h = cap.height
-        let sig = tex(&sigTex, w, h, .rgba16Float)
         let lumT = tex(&lumTex, (w + 15) / 16, (h + 15) / 16, .r16Float)
         let mask = tex(&maskTex, w, h, .r8Uint)
+        let block = tex(&blockTex, (lumT.width + 15) / 16, (lumT.height + 15) / 16, .r32Float), mean = tex(&meanTex, 1, 1, .r32Float)
         func pass(_ target: MTLTexture, _ p: MTLRenderPipelineState, clear: Bool = false, _ body: (MTLRenderCommandEncoder) -> Void) {
             let rp = MTLRenderPassDescriptor()
             rp.colorAttachments[0].texture = target
@@ -365,15 +342,20 @@ final class ScreenPipeline {
             body(e)
             e.endEncoding()
         }
+        var li: Float = linear ? 1 : 0
         if active {
-            var si = ScrIn(linearInput: linear ? 1 : 0)
-            pass(sig, gpu.pSig) { e in
+            pass(lumT, gpu.pLum) { e in
                 e.setFragmentTexture(cap, index: 0)
-                e.setFragmentBytes(&si, length: MemoryLayout<ScrIn>.stride, index: 0)
+                e.setFragmentBytes(&li, length: 4, index: 0)
                 e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             }
-            if profiles.contains(where: { $0.specPop > 0 }) {
-                pass(lumT, gpu.pLum) { e in e.setFragmentTexture(sig, index: 0); e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3) }
+            for (src, dst, b) in [(lumT, block, SIMD2<UInt32>(16, 16)), (block, mean, SIMD2<UInt32>(UInt32(block.width), UInt32(block.height)))] {
+                var bb = b
+                pass(dst, gpu.pDown) { e in
+                    e.setFragmentTexture(src, index: 0)
+                    e.setFragmentBytes(&bb, length: 8, index: 0)
+                    e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                }
             }
         }
         pass(mask, gpu.pMask, clear: true) { e in
@@ -386,11 +368,11 @@ final class ScreenPipeline {
             e.setVertexBytes(&size, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
             e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: rects.count)
         }
-        var u = ScrU(size: SIMD2(Float(w), Float(h)), debandThr: 3.0 / 255.0, debandRadius: Float(max(4, 16 * Double(h) / 1080)), showMask: showMask ? 1 : 0)
+        var u = ScrU(size: SIMD2(Float(w), Float(h)), debandThr: 3.0 / 255.0, debandRadius: Float(max(4, 16 * Double(h) / 1080)), showMask: showMask ? 1 : 0, linearInput: li)
         var profs = profiles
         pass(target, gpu.pFinal, clear: true) { e in
             if !active && !showMask { return }
-            e.setFragmentTexture(sig, index: 0); e.setFragmentTexture(lumT, index: 1); e.setFragmentTexture(mask, index: 2)
+            e.setFragmentTexture(cap, index: 0); e.setFragmentTexture(lumT, index: 1); e.setFragmentTexture(mask, index: 2); e.setFragmentTexture(mean, index: 3)
             e.setFragmentBytes(&u, length: MemoryLayout<ScrU>.stride, index: 0)
             e.setFragmentBytes(&profs, length: MemoryLayout<ScrProfile>.stride * profs.count, index: 1)
             e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)

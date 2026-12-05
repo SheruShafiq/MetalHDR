@@ -257,15 +257,10 @@ struct FinalU {
   view: u32,         // 0 normal, 1 split (left = untouched original), 2 EDR test strip
   sharpen: f32,      // 0..1 RCAS strength
   hdr: u32,          // 1 = inverse tone map
-  gamma: f32,        // SDR decoding gamma (RTX 'Contrast')
-  paperWhite: f32,   // EDR value of SDR white before highlight expansion
-  pRel: f32,         // highlight expansion ratio reached at SDR white
-  peak: f32,         // EDR cap (peak nits / SDR white nits)
-  saturation: f32,   // chroma scale
-  colorMix: f32,     // 0 = drive by luminance, 1 = by brightest channel
+  // The shared look (settings.js metalHdrLook), then:
+  gamma: f32, paperWhite: f32, pRel: f32, peak: f32, saturation: f32, colorMix: f32,
   undo709: u32,      // 1 = source is BT.709/601-tagged: pipeline values are the raw signal
-  wideColor: f32,    // 0..1 Rec.709 -> P3 gamut expansion
-  specPop: f32,      // 0..1 push small bright details toward peak
+  wideColor: f32, specPop: f32, toe: f32, black: f32, areaLimit: f32,
   _p0: u32,
 };
 
@@ -283,23 +278,6 @@ fn toP3(c: vec3f) -> vec3f {
     vec3f(0.1775380, 0.9668058, 0.0723974),
     vec3f(0.0, 0.0, 0.9105199));
   return m * c;
-}
-
-// Wide color: SDR video is mastered for Rec.709, a much smaller gamut than the
-// XDR panel's P3. Saturated colours are moved out toward the P3 primaries
-// (by reinterpreting their 709 values as P3), weighted by saturation^2 so
-// neutrals and pastels stay accurate, and with skin tones protected.
-fn wide(lin: vec3f) -> vec3f {
-  let exact = toP3(lin);
-  if (fu.wideColor <= 0.0) { return exact; }
-  let mx = max(lin.r, max(lin.g, lin.b));
-  let mn = min(lin.r, min(lin.g, lin.b));
-  let sat = select(0.0, (mx - mn) / mx, mx > 1e-6);
-  let warm = select(0.0, 1.0, lin.r >= lin.g && lin.g >= lin.b);
-  let t = (lin.g - lin.b) / max(lin.r - lin.b, 1e-6);   // 0 = red .. 1 = yellow
-  let skin = warm * smoothstep(0.1, 0.3, t) * (1.0 - smoothstep(0.55, 0.75, t)) * (1.0 - smoothstep(0.6, 0.95, sat));
-  let w = fu.wideColor * sat * sat * (1.0 - 0.8 * skin);
-  return mix(exact, lin, w);
 }
 
 fn linearToSrgb(c: vec3f) -> vec3f {
@@ -339,37 +317,58 @@ fn sharpen(p: vec2i) -> vec3f {
   return (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
 }
 
-// Inverse tone mapping (SDR -> HDR), the RTX HDR stage.
-// 1. Decode the SDR signal with a pure gamma (RTX: Contrast 0 = gamma 2.0).
-// 2. Treat the result as an extended-Reinhard tone map of an HDR scene whose
-//    white point is pRel, and invert it:
-//      SDR = L (1 + L/P^2) / (1 + L)  =>  L = 2y / (sqrt((1-y)^2 + 4y/P^2) + (1-y))
-//    Shadows/midtones stay ~linear (y small => L ~ y), highlights rise smoothly
-//    to exactly P at SDR white.
-// 3. Scale by the effective paper white (solved on the CPU so a 50% signal
-//    lands exactly on Middle grey nits) and cap at Peak.
-// The drive value mixes luminance with max(RGB) so saturated highlights
-// (neon, fire, coloured lights) expand too; RGB is scaled by one ratio to keep hue.
-// 'spec' (0..1, from Specular pop) pulls the highlight further toward peak,
-// in proportion to how bright it already is.
-fn itm(signal: vec3f, spec: f32) -> vec3f {
-  let lin = pow(signal, vec3f(fu.gamma));
-  let y709 = luma709(lin);
+// The shared look: a port of look() in native/player/Sources/Shaders.swift (keep them the same).
+// Linear BT.709 SDR light (1 = SDR white) -> linear Display P3 HDR light.
+fn toOklab(c: vec3f) -> vec3f {
+  var l = vec3f(dot(c, vec3f(0.4122214708, 0.5363325363, 0.0514459929)), dot(c, vec3f(0.2119034982, 0.6806995451, 0.1073969566)), dot(c, vec3f(0.0883024619, 0.2817188376, 0.6299787005)));
+  l = pow(max(l, vec3f(0.0)), vec3f(1.0 / 3.0));
+  return vec3f(dot(l, vec3f(0.2104542553, 0.7936177850, -0.0040720468)), dot(l, vec3f(1.9779984951, -2.4285922050, 0.4505937099)), dot(l, vec3f(0.0259040371, 0.7827717662, -0.8086757660)));
+}
+fn oklabToP3(k0: vec3f, chroma: f32) -> vec3f {
+  let k = vec3f(k0.x, k0.yz * chroma);
+  var l = vec3f(k.x + 0.3963377774 * k.y + 0.2158037573 * k.z, k.x - 0.1055613458 * k.y - 0.0638541728 * k.z, k.x - 0.0894841775 * k.y - 1.2914855480 * k.z);
+  l = l * l * l;
+  return toP3(vec3f(dot(l, vec3f(4.0767416621, -3.3077115913, 0.2309699292)), dot(l, vec3f(-1.2684380046, 2.6097574011, -0.3413193965)), dot(l, vec3f(-0.0041960863, -0.7034186147, 1.7076147010))));
+}
+fn minc(v: vec3f) -> f32 { return min(v.r, min(v.g, v.b)); }
+fn look(lin: vec3f, spec: f32, area: f32) -> vec3f {
   let mx = max(lin.r, max(lin.g, lin.b));
-  let drive = mix(y709, mx, fu.colorMix);
-  if (drive <= 1e-6) { return lin * fu.paperWhite; }
-
-  let y = clamp(drive, 0.0, 1.0);
-  let P = fu.pRel;
-  let om = 1.0 - y;
-  let Lh = 2.0 * y / (sqrt(om * om + 4.0 * y / (P * P)) + om);
-  let base = min(Lh * fu.paperWhite, fu.peak);
-  let outDrive = mix(base, fu.peak, clamp(spec * y, 0.0, 1.0));
-
-  var rgb = lin * (outDrive / drive);
-  let yo = luma709(rgb);
-  rgb = vec3f(yo) + (rgb - vec3f(yo)) * fu.saturation;
-  return max(rgb, vec3f(0.0));
+  let mn = min(lin.r, min(lin.g, lin.b));
+  let drive = mix(luma709(lin), mx, fu.colorMix);
+  if (drive <= 1e-6) { return vec3f(0.0); }
+  // Contrast: brightness only, pivoting on 50% grey. Darks go down (the darkest to 0), lights go up.
+  let m = 0.2140411;
+  var y = clamp(drive, 0.0, 1.0);
+  if (y < m) { y = m * pow(max(y - fu.black, 0.0) / (m - fu.black), fu.gamma); }
+  else { y = 1.0 - (1.0 - m) * pow(max((1.0 - y) / (1.0 - m), 0.0), fu.gamma); }
+  if (y <= 0.0) { return vec3f(0.0); }
+  // SDR plus a highlight boost; the toe keeps near-black deep; a bright picture gets less boost.
+  let yt = y * (y * y / (y * y + fu.toe * fu.toe));
+  let boost = max(fu.peak - fu.paperWhite, 0.0) * (1.0 - fu.areaLimit * smoothstep(0.25, 0.8, area));
+  let base = fu.paperWhite * yt + boost * pow(y, fu.pRel);
+  let outDrive = mix(base, max(base, fu.paperWhite + boost), clamp(spec * y, 0.0, 1.0));
+  // Colour: vibrance for muted colours, Wide color for saturated ones, skin spared, clean highlights.
+  let lab = toOklab(lin);
+  let C = length(lab.yz) / max(lab.x, 1e-4);
+  let sat = (mx - mn) / mx;
+  let t = (lin.g - lin.b) / max(lin.r - lin.b, 1e-6);
+  let warm = select(0.0, 1.0, lin.r >= lin.g && lin.g >= lin.b);
+  let skin = warm * smoothstep(0.1, 0.3, t) * (1.0 - smoothstep(0.55, 0.75, t)) * (1.0 - smoothstep(0.6, 0.95, sat));
+  var gain = (1.0 + 0.14 * (1.0 - smoothstep(0.02, 0.35, C)) * (1.0 - 0.6 * skin)) * (1.0 + 0.3 * fu.wideColor * sat * sat * (1.0 - 0.8 * skin));
+  gain = 1.0 + (gain - 1.0) * (1.0 - 0.5 * smoothstep(0.6, 1.0, y));
+  let chroma = fu.saturation * gain;
+  var p3 = oklabToP3(lab, chroma);
+  if (chroma > 1.0 && minc(p3) < 0.0) {   // more than the screen can show: the most it can, same hue
+    var lo = 1.0; var hi = chroma; var below = minc(p3); var above = max(minc(oklabToP3(lab, 1.0)), 0.0);
+    for (var i = 0; i < 6; i++) {
+      let c = 0.5 * (lo + hi);
+      let v = minc(oklabToP3(lab, c));
+      if (v < 0.0) { hi = c; below = v; } else { lo = c; above = v; }
+    }
+    p3 = oklabToP3(lab, mix(lo, hi, above / (above - below)));
+  }
+  p3 = max(p3, vec3f(0.0)) * (outDrive / drive);
+  return p3 * min(1.0, fu.peak / max(max(p3.r, max(p3.g, p3.b)), 1e-6));   // dim rather than clip
 }
 
 @fragment
@@ -392,32 +391,36 @@ fn fs(in: VsOut) -> @location(0) vec4f {
   }
 
   let sig = clamp(g, vec3f(0.0), vec3f(1.0));
-  var lin: vec3f;
+  let lin = toDisplayLinear(sig);
+  var outP3: vec3f;
   if (fu.hdr == 1u) {
-    // Specular pop: compare this pixel with the local brightness map. Small
-    // bright details are several times brighter than their surroundings;
-    // large bright areas (sky, white walls) are not, so they're left alone.
+    // Specular pop: small bright details are several times brighter than their surroundings.
+    let o = 1.0 / vec2f(textureDimensions(lumTex));
+    let pl = luma709(lin);
     var spec = 0.0;
     if (fu.specPop > 0.0) {
-      let o = 1.0 / vec2f(textureDimensions(lumTex));
       let m = (2.0 * textureSampleLevel(lumTex, samp, uv, 0.0).r
         + textureSampleLevel(lumTex, samp, uv + vec2f(o.x, 0.0), 0.0).r
         + textureSampleLevel(lumTex, samp, uv - vec2f(o.x, 0.0), 0.0).r
         + textureSampleLevel(lumTex, samp, uv + vec2f(0.0, o.y), 0.0).r
         + textureSampleLevel(lumTex, samp, uv - vec2f(0.0, o.y), 0.0).r) / 6.0;
-      let pl = luma709(toDisplayLinear(sig));
       spec = fu.specPop * smoothstep(1.3, 4.0, pl / max(m, 0.005)) * smoothstep(0.2, 0.6, pl);
     }
-    lin = itm(sig, spec); // sig is already the raw signal (see CLEAN)
+    // The frame's mean brightness, from a grid over the luminance map.
+    var mean = 0.0;
+    for (var j = 0; j < 4; j++) {
+      for (var i = 0; i < 4; i++) { mean += textureSampleLevel(lumTex, samp, (vec2f(f32(i), f32(j)) + 0.5) / 4.0, 0.0).r; }
+    }
+    outP3 = look(lin, spec, mean / 16.0);
   } else {
-    lin = toDisplayLinear(sig);
+    outP3 = toP3(lin);
   }
 
   if (fu.view == 2u && uv.x > 0.85) {
     // EDR test: patches at 1, 2, 4, 8, 16 x SDR white.
-    lin = vec3f(exp2(floor(uv.y * 5.0)));
+    outP3 = vec3f(exp2(floor(uv.y * 5.0)));
   }
-  return vec4f(linearToSrgb(wide(lin)), 1.0);
+  return vec4f(linearToSrgb(outP3), 1.0);
 }
 `;
 

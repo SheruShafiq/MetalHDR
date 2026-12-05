@@ -27,10 +27,10 @@ const run = (args, timeout = 600000) => JSON.parse(execFileSync(bin, args, { enc
 
 // The extension's settings code, loaded as the browser would.
 const ctx = vm.createContext({ Math, Number, Object });
-vm.runInContext(readFileSync(path.join(root, 'extension/settings.js'), 'utf8') + '\nthis.D = METALHDR_DEFAULTS; this.curve = metalHdrCurveParams;', ctx);
+vm.runInContext(readFileSync(path.join(root, 'extension/settings.js'), 'utf8') + '\nthis.D = METALHDR_DEFAULTS; this.curve = metalHdrLook;', ctx);
 
 // 1. Curve parity.
-console.log('\n# HDR curve vs the extension');
+console.log('\n# the shared look: player vs the extension');
 const cases = [
   [{}, 0.5],
   [{ peakNits: 1600, midGreyNits: 30, contrast: 25 }, 0.8],
@@ -45,7 +45,7 @@ for (const [over, linear] of cases) {
   const args = ['--render', path.join(media, 'movie.mp4'), '--at', '1', '--settings', JSON.stringify(s), '--edr', '16'];
   if (linear != null) args.push('--linear', String(linear));
   const m = run(args).curve;
-  const keys = ['sdrWhite', 'peakNits', 'gamma', 'paperWhite', 'pRel', 'peak'];
+  const keys = ['sdrWhite', 'peakNits', 'gamma', 'paperWhite', 'pRel', 'peak', 'toe', 'black', 'saturation'];
   const worst = Math.max(...keys.map((k) => Math.abs(m[k] - js[k]) / Math.max(1e-6, Math.abs(js[k]))));
   check(worst < 1e-4, `curve ${JSON.stringify(over)} linear=${linear}: max rel diff ${worst.toExponential(1)} (paper white ${m.paperWhite.toFixed(3)}, peak ${m.peak.toFixed(2)})`);
 }
