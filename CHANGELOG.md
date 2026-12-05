@@ -5,6 +5,7 @@
 - A new default look: deeper blacks, brighter small highlights, and colours that are richer without looking oversaturated. White pages and other bright screens stay comfortable.
 - Less GPU work per frame, and MetalHDR no longer queues up frames, so games lose less frame rate.
 - The Chrome extension now looks the same as the app. Its Peak slider stops at 1600 nits, the brightest the XDR display shows.
+- The Chrome extension works on video on any website, not just YouTube.
 - Saturation is gentler: +50 now means 1.5× instead of 1.8×.
 
 ## 0.9.2 (2026-12-05)
