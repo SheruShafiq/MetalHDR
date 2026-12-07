@@ -5,15 +5,15 @@ struct Settings: Codable, Equatable {
     var enabled = true
     var hdr = true
     var peakNits = 1600.0        // 400..1600, at full screen brightness
-    var midGreyNits = 130.0      // 10..200, at full screen brightness (130 = greys as in SDR)
+    var midGreyNits = 160.0      // 10..200, at full screen brightness (130 = greys as in SDR; 160 lifts them a little, as HDR whites make them look darker)
     var contrast = 0.0           // -50..50
     var saturation = 0.0         // -50..50
     var brightnessAuto = true    // follow macOS brightness (read directly here)
     var brightness = 60.0        // manual: where the macOS slider is, 0..100
     var display = "xdr"
     var customSdrMax = 600.0
-    var colorfulHighlights = 35.0
-    var wideColor = 50.0
+    var colorfulHighlights = 25.0
+    var wideColor = 40.0
     var specularPop = 30.0
     var deband = true
     var vsr = -1                 // -1 auto, 0 off, 1...4
@@ -21,17 +21,20 @@ struct Settings: Codable, Equatable {
     var neuralUnits = "ane"      // where the network runs: 'ane' (Neural Engine) | 'gpu'
     var view = "normal"          // normal | split | edr-test
     var showHud = false
-    var lookVersion = 2          // see load()
+    var lookVersion = 3          // see load()
 
     static let key = "metalhdr-settings"
     static func load() -> Settings {
         guard let d = UserDefaults.standard.data(forKey: key), var s = try? JSONDecoder().decode(Settings.self, from: d) else { return Settings() }
-        // Saved before the shared look (0.9.3): the HDR settings meant something else then.
-        if (try? JSONSerialization.jsonObject(with: d) as? [String: Any])?["lookVersion"] == nil {
-            let n = Settings()
-            s.peakNits = n.peakNits; s.midGreyNits = n.midGreyNits; s.contrast = 0; s.saturation = 0; s.wideColor = n.wideColor
-        }
+        // Saved before 0.9.4: the HDR sliders meant something else then.
+        if ((try? JSONSerialization.jsonObject(with: d) as? [String: Any])?["lookVersion"] as? Int ?? 0) < 3 { s.resetLook() }
         return s
+    }
+    // The HDR look back to the defaults (display settings and the rest kept).
+    mutating func resetLook() {
+        let n = Settings()
+        peakNits = n.peakNits; midGreyNits = n.midGreyNits; contrast = n.contrast; saturation = n.saturation
+        colorfulHighlights = n.colorfulHighlights; wideColor = n.wideColor; specularPop = n.specularPop; lookVersion = n.lookVersion
     }
     func save() { if let d = try? JSONEncoder().encode(self) { UserDefaults.standard.set(d, forKey: Settings.key) } }
 
@@ -114,7 +117,7 @@ func lookFor(_ s: Settings, _ live: LiveDisplay?) -> LookOnDisplay {
 }
 
 // The parameters of look() (Shaders.swift), the shared picture. peak and midGrey are
-// relative to SDR white. Contrast 0 is already a little deeper than SDR (blacks go to 0).
+// relative to SDR white. Contrast 0 keeps SDR's shadows (only near-black stays black).
 struct Look {
     var gamma: Float = 1, paperWhite: Float = 1, pRel: Float = 1, peak: Float = 1
     var saturation: Float = 1, colorMix: Float = 0, wideColor: Float = 0, specPop: Float = 0
@@ -122,17 +125,19 @@ struct Look {
     static let off = Look()   // identity: SDR as it is
 }
 func srgbToLinear(_ v: Double) -> Double { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
-let lookContrastBase = 5.0   // what Contrast 0 means
+// 0.9.4: at the top of their range these used to push saturated colours to full HDR
+// brightness and far into P3 (neon); now 100 is still a clear effect, not a glow.
+let lookColorMixMax = 0.4, lookWideMax = 0.5
 let lookAreaLimit: Float = 0.55   // how much less boost a big bright area gets
 func makeLook(_ s: Settings, peak: Double, midGrey: Double) -> Look {
     guard s.hdr else { return .off }
-    let c = s.contrast + lookContrastBase, boost = 3.5
-    let gamma = 1 + c / (c > 0 ? 80 : 250)
+    let c = s.contrast, boost = 3.5
+    let gamma = 1 + c / (c > 0 ? 250 : 400)   // gentle both ways: +50 deepens shadows without losing them
     let x = srgbToLinear(0.5), xb = pow(x, boost)
     let pw = min(max((midGrey - peak * xb) / (x - xb), 0.01), peak)
     return Look(gamma: Float(gamma), paperWhite: Float(pw), pRel: Float(boost), peak: Float(peak),
-                saturation: Float(s.saturation >= 0 ? 1 + s.saturation / 100 : 1 + s.saturation / 50), colorMix: Float(s.colorfulHighlights / 100),
-                wideColor: Float(s.wideColor / 100), specPop: Float(s.specularPop / 100),
-                toe: Float(0.214 * pow(0.0035 / 0.214, gamma)), black: Float(srgbToLinear(16 / 255 * max(c, 0) / 50)),
+                saturation: Float(s.saturation >= 0 ? 1 + s.saturation / 200 : 1 + s.saturation / 50), colorMix: Float(s.colorfulHighlights / 100 * lookColorMixMax),
+                wideColor: Float(s.wideColor / 100 * lookWideMax), specPop: Float(s.specularPop / 100),
+                toe: Float(0.214 * pow(0.0008 / 0.214, gamma)), black: Float(srgbToLinear(2 / 255 * max(c, 0) / 50)),
                 areaLimit: lookAreaLimit, deband: s.deband ? 1 : 0)
 }

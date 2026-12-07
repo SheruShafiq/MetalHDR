@@ -72,7 +72,7 @@ final class Engine {
         let d = Store.shared.data
         guard d.master else { return false }
         if d.defaultEnabled { return true }
-        let running = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+        let running = Set(NSWorkspace.shared.runningApplications.compactMap(\.metalHDRKey))
         return d.apps.contains { $0.value.enabled && running.contains($0.key) }
     }
 

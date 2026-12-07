@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.4 (2026-12-07)
+
+- A new default look: shadows keep their detail and sit a little brighter than SDR, and colours look natural. The HDR sliders are gentler at their extremes: Contrast no longer crushes shadows to black, and Colorful highlights and Wide color no longer make colours glow.
+- Settings saved by earlier versions are reset to the new look once. A copy of the old settings is kept in `~/Library/Application Support/MetalHDR/settings-before-0.9.4.json`.
+- Settings Over Games (Control-Option-H): the picture settings in a panel above full-screen games, without switching away from them.
+- Windows games in CrossOver or Wine can be turned on and off and get their own settings, kept under the game's program name.
+- Fixed: no HDR in full-screen games and streams that cover the menu bar, such as Moonlight at the Mac's full resolution and Windows games under CrossOver or Wine.
+
 ## 0.9.3 (2026-12-05)
 
 - A new default look: deeper blacks, brighter small highlights, and colours that are richer without looking oversaturated. White pages and other bright screens stay comfortable.

@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import ServiceManagement
 
 enum ScreenApp {
@@ -16,6 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var item: NSStatusItem!
     private let menu = NSMenu()
     private var settings: SettingsWindow?
+    private var panel: SettingsWindow?
     private var welcome: WelcomeWindow?
     private var frontApp: NSRunningApplication?
 
@@ -48,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NotificationCenter.default.addObserver(forName: Store.changed, object: nil, queue: .main) { [weak self] _ in self?.updateIcon() }
         Control.serve()
         Engine.shared.setup()
+        HotKey.register { [weak self] in self?.togglePanel() }
         if !UserDefaults.standard.bool(forKey: WelcomeWindow.shownKey) {
             welcome = WelcomeWindow()
             welcome?.show()
@@ -85,15 +88,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             _ = add(String(format: "Running · %.0f fps · GPU %.1f ms", fps, ms), nil)
         }
         m.addItem(.separator())
-        if let a = frontApp, let b = a.bundleIdentifier, a.processIdentifier != getpid() {
+        if let a = frontApp, let b = a.metalHDRKey, a.processIdentifier != getpid() {
             _ = add("HDR for “\(a.localizedName ?? b)”", #selector(toggleApp(_:)), Store.shared.isEnabled(b), obj: a)
         }
         let apps = NSMenuItem(title: "Apps", action: nil, keyEquivalent: "")
         let sub = NSMenu()
-        let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && $0.processIdentifier != getpid() && !systemBundles.contains($0.bundleIdentifier ?? "") }
+        let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && $0.processIdentifier != getpid() && !systemBundles.contains($0.metalHDRKey ?? "") }
             .sorted { ($0.localizedName ?? "").localizedCaseInsensitiveCompare($1.localizedName ?? "") == .orderedAscending }
         for a in running {
-            guard let b = a.bundleIdentifier else { continue }
+            guard let b = a.metalHDRKey else { continue }
             let i = NSMenuItem(title: a.localizedName ?? b, action: #selector(toggleApp(_:)), keyEquivalent: "")
             i.target = self; i.state = Store.shared.isEnabled(b) ? .on : .off; i.representedObject = a
             i.image = a.icon.map { ic in let c = ic.copy() as! NSImage; c.size = NSSize(width: 16, height: 16); return c }
@@ -107,6 +110,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         m.addItem(apps)
         m.addItem(.separator())
         _ = add("Settings…", #selector(showSettings), key: ",")
+        let p = add("Settings Over Games", #selector(togglePanel), panel?.window.isVisible ?? false, key: "h")
+        p.keyEquivalentModifierMask = [.control, .option]
         _ = add("Show Where HDR Applies", #selector(toggleMask), Engine.shared.showMask)
         _ = add("Open at Login", #selector(toggleLogin), SMAppService.mainApp.status == .enabled)
         m.addItem(.separator())
@@ -118,7 +123,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleDefault() { Store.shared.data.defaultEnabled.toggle() }
     @objc private func toggleMask() { Engine.shared.showMask.toggle() }
     @objc private func toggleApp(_ i: NSMenuItem) {
-        guard let a = i.representedObject as? NSRunningApplication, let b = a.bundleIdentifier else { return }
+        guard let a = i.representedObject as? NSRunningApplication, let b = a.metalHDRKey else { return }
         Store.shared.setEnabled(b, !Store.shared.isEnabled(b), name: a.localizedName)
     }
     @objc private func toggleLogin() {
@@ -135,6 +140,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.activate(ignoringOtherApps: true)
         settings?.show(app: frontApp)
     }
+    // The settings as a panel over full-screen games, for the app in front (Control-Option-H).
+    @objc func togglePanel() {
+        if panel == nil { panel = SettingsWindow(floating: true) }
+        guard let p = panel else { return }
+        if p.window.isVisible { p.window.orderOut(nil) } else { p.show(app: frontApp) }
+    }
     @objc private func about() {
         NSApp.activate(ignoringOtherApps: true)
         NSApp.orderFrontStandardAboutPanel(options: [.credits: NSAttributedString(
@@ -142,4 +153,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor])])
     }
     @objc private func quit() { NSApp.terminate(nil) }
+}
+
+// A system-wide shortcut (Control-Option-H). Carbon's hot keys need no Accessibility permission.
+enum HotKey {
+    private static var action: (() -> Void)?
+    private static var ref: EventHotKeyRef?
+    static func register(_ f: @escaping () -> Void) {
+        action = f
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in DispatchQueue.main.async { HotKey.action?() }; return noErr }, 1, &spec, nil, nil)
+        let st = RegisterEventHotKey(UInt32(kVK_ANSI_H), UInt32(controlKey | optionKey), EventHotKeyID(signature: 0x4D484452, id: 1), GetApplicationEventTarget(), 0, &ref)
+        if st != noErr { Log.write("couldn't register Control-Option-H (\(st)): another app uses it") }
+    }
 }

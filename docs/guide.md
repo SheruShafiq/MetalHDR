@@ -10,6 +10,7 @@ Click the sun in the menu bar.
 | **HDR for “app”** | Turns it on or off for the app in front |
 | **Apps** | The same for any running app. **HDR for apps without their own setting** covers everything else |
 | **Settings…** | Picture settings, for all apps or one |
+| **Settings Over Games** (Control-Option-H) | The picture settings in a panel above full-screen games, for the game in front |
 | **Show Where HDR Applies** | Tints the parts of the screen being changed |
 | **Open at Login** | Starts MetalHDR when you log in |
 
@@ -20,8 +21,8 @@ Choose an app under **Settings for** and tick **Own settings** to give it its ow
 | Setting | What it changes |
 |---|---|
 | Peak brightness | How bright white and highlights get |
-| Middle grey | Overall brightness of the picture. 130 is close to the original |
-| Contrast | Higher makes dark areas darker |
+| Middle grey | Overall brightness of the picture. 130 is close to the original; the default 160 lifts it a little |
+| Contrast | Higher makes dark areas darker and bright areas brighter, without losing shadow detail |
 | Saturation | 0 is slightly vivid; −25 is neutral |
 | Colorful highlights | How strongly bright colours, such as neon and fire, are brightened |
 | Wide color | Pushes strong colours beyond the standard range |
@@ -29,6 +30,12 @@ Choose an app under **Settings for** and tick **Own settings** to give it its ow
 | Deband | Smooths visible steps in skies and gradients |
 
 **Reset these settings** goes back to the standard look.
+
+## Games
+
+Press **Control-Option-H** while a game is in front. The settings open in a panel above the game, without switching away from it, so you see every change live. Anything you change there is saved for that game alone. Press Control-Option-H again to hide the panel.
+
+Windows games running in CrossOver or Wine have no Mac app identity. MetalHDR keeps their settings under the game's program name (for example `DBXV2.exe`), so they work the same each time you start the game.
 
 ## Common problems
 

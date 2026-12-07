@@ -100,7 +100,7 @@ enum SelfTest {
         let at2 = render(capture(linear: true), linear: true, profile: prof)
         check(abs(Double(at2(300, 100)[1]) - c.peak) / c.peak < 0.03, "with Specular pop and Deband: flat white still → peak", at2(300, 100))
 
-        // Shadows keep their SDR brightness; highlights rise steadily to the peak.
+        // Shadows a little brighter than SDR (HDR whites make them look darker), never darker; highlights rise steadily to the peak.
         for linear in [true, false] {
             var last = 0.0, rising = true, shadows: [String] = [], ok = true
             for i in 1...20 {
@@ -108,12 +108,13 @@ enum SelfTest {
                 let sdr = grey <= 0.04045 ? grey / 12.92 : pow((grey + 0.055) / 1.055, 2.4)
                 let v = Double(render(capture(linear: linear, grey: grey), linear: linear, profile: profFlat)(150, 100)[1])
                 rising = rising && v > last; last = v
-                if grey >= 0.1, grey < 0.45 { ok = ok && v / sdr > 0.65 && v / sdr < 1.06; shadows.append(String(format: "%.2f", v / sdr)) }
+                if grey >= 0.1, grey < 0.45 { ok = ok && v / sdr > 1.0 && v / sdr < 1.3; shadows.append(String(format: "%.2f", v / sdr)) }
             }
-            check(ok, "\(linear ? "HDR" : "8-bit") capture: shadows close to SDR (a little deeper)", shadows)
+            check(ok, "\(linear ? "HDR" : "8-bit") capture: shadows a little brighter than SDR, never darker", shadows)
             let black = render(capture(linear: linear, grey: 0), linear: linear, profile: profFlat)(150, 100)
             let near = Double(render(capture(linear: linear, grey: 5 / 255), linear: linear, profile: profFlat)(150, 100)[1]) * 600
-            check(black[1] == 0 && near < 0.2, "\(linear ? "HDR" : "8-bit") capture: black stays 0 and near-black stays deep", near)
+            let nearSDR = 5.0 / 255 / 12.92 * 600
+            check(black[1] == 0 && near > nearSDR * 0.5 && near < nearSDR * 1.3, "\(linear ? "HDR" : "8-bit") capture: black stays 0, near-black stays near-black (not crushed, not lifted)", [near, nearSDR])
             check(rising, "\(linear ? "HDR" : "8-bit") capture: brighter in, brighter out")
         }
 
@@ -150,14 +151,14 @@ enum SelfTest {
                 check(worst < 3 && top <= c.peak * 1.01, "\(name), colorful highlights \(Int(mix)): hues kept, nothing above the peak", shifts + [String(format: "brightest %.2f of %.2f", top, c.peak)])
             }
         }
-        // Contrast parts light from dark around middle grey: darks drop, the darkest to 0, lights rise.
+        // Contrast parts light from dark around middle grey: darks drop without being lost, lights rise.
         var high = noSpec; high.contrast = 50
         let tones = [8, 16, 26, 51, 90, 128, 180, 220, 255].map { code -> (Int, Double, Double) in
             let cap = capture(linear: false, grey: Double(code) / 255)
             return (code, Double(render(cap, linear: false, profile: profFlat)(150, 100)[1]) * 600, Double(render(cap, linear: false, profile: flat(high))(150, 100)[1]) * 600)
         }
-        check(tones[0].2 == 0 && tones[3].2 < tones[3].1 * 0.5 && abs(tones[5].2 / tones[5].1 - 1) < 0.05 && tones[6].2 > tones[6].1 * 1.1,
-              "Contrast at max: darks darker, near-black 0, middle grey kept, lights lighter", tones.map { String(format: "%d: %.2f → %.2f nits", $0.0, $0.1, $0.2) })
+        check(tones[0].2 > 0 && tones[0].2 < tones[0].1 && tones[3].2 < tones[3].1 * 0.85 && abs(tones[5].2 / tones[5].1 - 1) < 0.05 && tones[6].2 > tones[6].1 * 1.1,
+              "Contrast at max: darks darker but not crushed, middle grey kept, lights lighter", tones.map { String(format: "%d: %.2f → %.2f nits", $0.0, $0.1, $0.2) })
 
         // Dimming or brightening the screen must not change the picture relative to SDR white.
         for linear in [0.01, 0.1, 1.0] {
@@ -173,7 +174,8 @@ enum SelfTest {
         }
         func level(_ w: [[String: Any]], front: pid_t = 7, on: Bool = true) -> Int { DisplaySession.overlayLevel(w, display: disp, apps: [front, 0], on: { _ in on }).level }
         check(level([win(7, shield, disp)]) == shield + 1, "full-screen window above the menu bar: overlay goes above it", level([win(7, shield, disp)]))
-        check(shield + 1 < Int(CGWindowLevelForKey(.cursorWindow)), "…but stays below the cursor")
+        let wineTop = Int(CGWindowLevelForKey(.cursorWindow))   // Wine's exclusive full screen (CrossOver games)
+        check(level([win(7, wineTop, disp), win(7, shield, disp)]) == wineTop + 1, "Wine full-screen window at the cursor's level: overlay above it", level([win(7, wineTop, disp)]))
         check(level([win(7, 0, disp)]) == base, "normal full-screen window: overlay stays below the menu bar")
         check(level([win(7, shield, disp)], on: false) == base, "app with HDR off: overlay stays")
         check(level([win(8, shield, disp)]) == base, "another app's window over the screen: overlay stays")

@@ -12,7 +12,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 swiftc -O -swift-version 5 -target arm64-apple-macos15.0 ${METALHDR_DEBUG:+-D METALHDR_DEBUG} \
   -o "$app/Contents/MacOS/MetalHDR" Sources/*.swift \
   ../player/Sources/Shaders.swift ../player/Sources/Settings.swift ../Sources/Displays.swift ../Sources/Util.swift \
-  -framework AppKit -framework Metal -framework ScreenCaptureKit -framework CoreVideo -framework CoreMedia -framework ServiceManagement
+  -framework AppKit -framework Metal -framework ScreenCaptureKit -framework CoreVideo -framework CoreMedia -framework ServiceManagement -framework Carbon
 cp Info.plist "$app/Contents/Info.plist"
 cp icon/MetalHDR.icns ../../LICENSE ../../THIRD_PARTY_NOTICES.md "$app/Contents/Resources/"
 ../signing.sh sign "$app"

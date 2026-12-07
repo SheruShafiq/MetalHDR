@@ -23,8 +23,6 @@ struct StoreData: Codable, Equatable {
         var s = Settings()
         s.vsr = 0
         s.upscaler = "classic"
-        s.peakNits = 1600; s.midGreyNits = 130   // nits at full brightness (600-nit white): greys as in SDR, whites to the panel's peak
-        s.wideColor = 50   // saturated colours reach into Display P3; muted ones and skin barely change
         return s
     }
 
@@ -36,6 +34,10 @@ struct StoreData: Codable, Equatable {
         if let v = try? c.decode(Bool.self, forKey: .defaultEnabled) { defaultEnabled = v }
         if let v = try? c.decode(Settings.self, forKey: .defaults) { defaults = v }
         if let v = try? c.decode([String: AppProfile].self, forKey: .apps) { apps = v }
+        // Saved before 0.9.4: the HDR sliders meant something else then (they crushed shadows and
+        // made colours glow), so everyone starts again from the new look.
+        if defaults.lookVersion < 3 { defaults.resetLook() }
+        for (k, p) in apps where (p.custom?.lookVersion ?? 3) < 3 { apps[k]?.custom?.resetLook() }
         if let v = try? c.decode(Double.self, forKey: .cornerRadius) { cornerRadius = v }
     }
 }
@@ -48,7 +50,16 @@ final class Store {
     private var _data: StoreData
 
     private init() {
-        if let d = UserDefaults.standard.data(forKey: Store.key), let s = try? JSONDecoder().decode(StoreData.self, from: d) { _data = s } else { _data = StoreData() }
+        if let d = UserDefaults.standard.data(forKey: Store.key), let s = try? JSONDecoder().decode(StoreData.self, from: d) {
+            _data = s
+            // The 0.9.4 look resets the HDR sliders: keep a copy of what they were.
+            if !String(decoding: d, as: UTF8.self).contains("\"lookVersion\":3") {
+                let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/MetalHDR", isDirectory: true)
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try? d.write(to: dir.appendingPathComponent("settings-before-0.9.4.json"))
+                if let n = try? JSONEncoder().encode(s) { UserDefaults.standard.set(n, forKey: Store.key) }
+            }
+        } else { _data = StoreData() }
     }
 
     var data: StoreData {
@@ -87,6 +98,17 @@ final class Store {
         if let name { p.name = name }
         d.apps[bundle] = p
         data = d
+    }
+}
+
+extension NSRunningApplication {
+    // What an app's settings are kept under: its bundle ID or, for apps without one
+    // (Windows games under CrossOver or Wine), its program name, e.g. "exe:DBXV2.exe",
+    // which stays the same from one launch to the next.
+    var metalHDRKey: String? {
+        if let b = bundleIdentifier { return b }
+        if let n = localizedName ?? executableURL?.lastPathComponent, !n.isEmpty { return "exe:" + n }
+        return nil
     }
 }
 

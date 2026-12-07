@@ -8,7 +8,7 @@ func renderUI(to dir: String) -> Int32 {
     NSApp.setActivationPolicy(.prohibited)
     if let p = Bundle.main.path(forResource: "MetalHDR", ofType: "icns") { NSApp.applicationIconImage = NSImage(contentsOfFile: p) }
     for (name, look) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
-        for (file, w) in [("settings", SettingsWindow(forPicture: true).window), ("welcome", WelcomeWindow().window)] {
+        for (file, w) in [("settings", SettingsWindow(forPicture: true).window), ("panel", SettingsWindow(forPicture: true, floating: true).window), ("welcome", WelcomeWindow().window)] {
             w.appearance = NSAppearance(named: look)
             guard let v = w.contentView?.superview else { return 1 }
             w.displayIfNeeded(); v.layoutSubtreeIfNeeded()

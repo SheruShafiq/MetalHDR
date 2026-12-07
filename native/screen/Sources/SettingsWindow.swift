@@ -2,8 +2,11 @@ import AppKit
 
 // Per-app settings: pick "Default" or an app, turn HDR on for it, and give it
 // its own sliders (otherwise it follows Default). Changes apply live.
+// As a floating panel (Control-Option-H) it shows above full-screen games without
+// taking focus from them, and any change is saved as that app's own settings.
 final class SettingsWindow: NSObject {
     let window: NSWindow
+    let floating: Bool
     private let target = NSPopUpButton(frame: .zero, pullsDown: false)
     private let enabled = NSButton(checkboxWithTitle: "HDR on for this app", target: nil, action: nil)
     private let own = NSButton(checkboxWithTitle: "Own settings (otherwise uses Default)", target: nil, action: nil)
@@ -14,9 +17,23 @@ final class SettingsWindow: NSObject {
     private var refreshers: [() -> Void] = []
     private var profileControls: [NSControl] = []
 
-    init(forPicture: Bool = false) {
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 640), styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
-        window.title = "MetalHDR"
+    init(forPicture: Bool = false, floating: Bool = false) {
+        self.floating = floating
+        let rect = NSRect(x: 0, y: 0, width: 460, height: 640)
+        if floating {
+            let p = NSPanel(contentRect: rect, styleMask: [.titled, .closable, .nonactivatingPanel, .utilityWindow, .hudWindow], backing: .buffered, defer: false)
+            p.isFloatingPanel = true
+            p.becomesKeyOnlyIfNeeded = true   // sliders and checkboxes work without taking the keyboard from the game
+            p.hidesOnDeactivate = false
+            // Above everything a game can use (the overlay leaves it untouched, see buildMask).
+            p.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.maximumWindow)))
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            p.title = "MetalHDR · ⌃⌥H to hide"
+            window = p
+        } else {
+            window = NSWindow(contentRect: rect, styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+            window.title = "MetalHDR"
+        }
         window.isReleasedWhenClosed = false
         super.init()
         build()
@@ -25,18 +42,31 @@ final class SettingsWindow: NSObject {
     }
 
     func show(app: NSRunningApplication?) {
-        reloadTargets(select: app?.bundleIdentifier)
+        reloadTargets(select: app?.metalHDRKey)
         refresh()
-        window.center()
-        window.makeKeyAndOrderFront(nil)
+        if floating {
+            if !window.isVisible, let sc = NSScreen.main {   // top right, out of the middle of the game
+                let f = sc.visibleFrame
+                window.setFrameTopLeftPoint(NSPoint(x: f.maxX - window.frame.width - 20, y: f.maxY - 20))
+            }
+            window.orderFrontRegardless()
+        } else {
+            window.center()
+            window.makeKeyAndOrderFront(nil)
+        }
     }
 
-    // Settings being edited: the app's own, else Default.
+    // Settings being edited: the app's own, else Default. The floating panel always
+    // edits the app's own (made from Default on the first change).
     private var s: Settings {
         get { Store.shared.settings(bundle) }
         set {
             var d = Store.shared.data
-            if let b = bundle, var p = d.apps[b], p.custom != nil { p.custom = newValue; d.apps[b] = p } else { d.defaults = newValue }
+            if let b = bundle, floating || d.apps[b]?.custom != nil {
+                var p = d.apps[b] ?? AppProfile(enabled: Store.shared.isEnabled(b), custom: nil, name: targets.first { $0.bundle == b }?.title)
+                p.custom = newValue
+                d.apps[b] = p
+            } else { d.defaults = newValue }
             Store.shared.data = d
         }
     }
@@ -52,7 +82,7 @@ final class SettingsWindow: NSObject {
         var seen = Set<String>()
         for (b, p) in d.apps.sorted(by: { ($0.value.name ?? $0.key) < ($1.value.name ?? $1.key) }) { list.append((p.name ?? b, b)); seen.insert(b) }
         for a in NSWorkspace.shared.runningApplications where a.activationPolicy == .regular && a.processIdentifier != getpid() {
-            guard let b = a.bundleIdentifier, !seen.contains(b), !systemBundles.contains(b) else { continue }
+            guard let b = a.metalHDRKey, !seen.contains(b), !systemBundles.contains(b) else { continue }
             list.append((a.localizedName ?? b, b)); seen.insert(b)
         }
         targets = list
@@ -177,13 +207,14 @@ final class SettingsWindow: NSObject {
             enabled.state = d.defaultEnabled ? .on : .off
             own.isHidden = true
         }
-        let editable = bundle == nil || d.apps[bundle!]?.custom != nil
+        let editable = floating || bundle == nil || d.apps[bundle!]?.custom != nil
         profileControls.forEach { $0.isEnabled = editable }
         refreshers.forEach { $0() }
         let ds = Displays.read().first { ($0["builtin"] as? Bool) == true } ?? Displays.read().first
         let c = lookFor(s, LiveDisplay(linear: ds?["linear"] as? Double, edrPotential: ds?["edrPotential"] as? Double))
         readout.stringValue = "HDR follows your screen's brightness; the nits above are for full brightness.\nRight now SDR white ≈ \(Int(c.sdrWhite)) nits and HDR white ≈ \(Int(c.peakNits)) nits.\n"
             + (editable ? "" : "This app uses Default's settings; tick “Own settings” to change them for it alone.\n")
+            + (floating && bundle != nil && d.apps[bundle!]?.custom == nil ? "Changes here are saved for this app alone.\n" : "")
             + "Already-HDR content (HDR video, HDR photos) is left untouched."
         if let v = window.contentView {   // fit the rows shown, keeping the title bar in place
             v.layoutSubtreeIfNeeded()

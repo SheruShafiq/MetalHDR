@@ -96,6 +96,7 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
         // appear in ScreenCaptureKit's list, so wait for it; failing that, leave out all
         // of MetalHDR's windows; failing that, don't start.
         let wid = CGWindowID(window.windowNumber)
+        overlayNumber = Int(wid)
         var filter: SCContentFilter? = nil
         var how = ""
         for attempt in 0..<40 {
@@ -228,13 +229,14 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var bundleCache: [pid_t: String] = [:]
     private func bundle(_ pid: pid_t) -> String {
         if let c = bundleCache[pid] { return c }
-        let b = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "pid:\(pid)"
+        let b = NSRunningApplication(processIdentifier: pid)?.metalHDRKey ?? "pid:\(pid)"
         bundleCache[pid] = b
         return b
     }
 
     static let baseLevel = Int(CGWindowLevelForKey(.mainMenuWindow)) - 1
     private var level = baseLevel, raisedFor: pid_t = 0
+    private var overlayNumber = 0
 
     // Some full-screen games and streams (SDL apps such as Moonlight, for one) put their
     // window above the menu bar, so above our overlay too. While such a window of an app
@@ -243,7 +245,7 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
     static func overlayLevel(_ list: [[String: Any]], display: CGRect, apps: Set<pid_t>, on: (pid_t) -> Bool) -> (level: Int, pid: pid_t) {
         for info in list {   // front to back
             guard let layer = info[kCGWindowLayer as String] as? Int, layer >= baseLevel,
-                  layer <= Int(CGShieldingWindowLevel()),
+                  layer < Int(CGWindowLevelForKey(.maximumWindow)),   // Wine games go up to the cursor's level
                   let pid = info[kCGWindowOwnerPID as String] as? pid_t, apps.contains(pid),
                   let bd = info[kCGWindowBounds as String] as? NSDictionary, let b = CGRect(dictionaryRepresentation: bd),
                   (info[kCGWindowAlpha as String] as? Double ?? 1) > 0.01 else { continue }
@@ -275,6 +277,17 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
         var on = 0
         let me = getpid()
         for info in list.reversed() {   // the list is front to back
+            // Our own windows (the settings panel over a game, the settings window) are never
+            // processed, whatever their level; the overlay itself isn't in the picture.
+            if info[kCGWindowOwnerPID as String] as? pid_t == me, info[kCGWindowNumber as String] as? Int != overlayNumber,
+               let bd = info[kCGWindowBounds as String] as? NSDictionary, let b = CGRect(dictionaryRepresentation: bd) {
+                let r = b.intersection(pointBounds)
+                if !r.isNull, r.width >= 1, r.height >= 1 {
+                    rects.append(MaskRect(r: SIMD4(Float(r.minX - pointBounds.minX) * sx, Float(r.minY - pointBounds.minY) * sy,
+                                                   Float(r.maxX - pointBounds.minX) * sx, Float(r.maxY - pointBounds.minY) * sy), idx: 0, radius: 0))
+                }
+                continue
+            }
             guard let layer = info[kCGWindowLayer as String] as? Int, layer >= 0, layer < level,
                   let pid = info[kCGWindowOwnerPID as String] as? pid_t,
                   let bd = info[kCGWindowBounds as String] as? NSDictionary, let b = CGRect(dictionaryRepresentation: bd),
