@@ -35,6 +35,10 @@ Choose an app under **Settings for** and tick **Own settings** to give it its ow
 
 Press **Control-Option-H** while a game is in front. The settings open in a panel above the game, without switching away from it, so you see every change live. Anything you change there is saved for that game alone. Press Control-Option-H again to hide the panel.
 
+While a game fills the screen, MetalHDR switches to **game mode** by itself: a lighter capture and a solid overlay, for steadier frame times. The menu shows **Game mode: on** while it's active, and the delay MetalHDR adds.
+
+MetalHDR has to capture the screen and redraw it, so it adds about two screen refreshes of delay (around 17 ms at 120 Hz). In fast games, such as fighting games and competitive shooters, you may prefer HDR off.
+
 Windows games running in CrossOver or Wine have no Mac app identity. MetalHDR keeps their settings under the game's program name (for example `DBXV2.exe`), so they work the same each time you start the game.
 
 ## Common problems

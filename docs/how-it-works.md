@@ -16,7 +16,11 @@ Capture runs only while an app with HDR on is running.
 
 Measured on an M5 Pro at 3456×2234: 0.6 ms of GPU time per frame for MetalHDR's own passes. A frame lasts 8.3 ms at 120 Hz. MetalHDR works on one frame at a time; if the screen changes faster than that, it skips to the newest frame instead of queueing, so it can't pile up work on the GPU while a game is using it.
 
-`MetalHDR --bench` runs a synthetic GPU-heavy game alone and then with MetalHDR's work for every screen frame, and prints how much each game frame slows down. The capture copy and the compositor are part of that cost, not just MetalHDR's passes. Added display delay and battery use haven't been measured.
+`MetalHDR --bench` runs a synthetic GPU-heavy game alone and then with MetalHDR's work for every screen frame, and prints how much each game frame slows down. The capture copy and the compositor are part of that cost, not just MetalHDR's passes. Battery use hasn't been measured.
+
+The menu shows the added delay live: from a frame appearing on screen to MetalHDR's processed copy of it appearing (ScreenCaptureKit's display time to the drawable's presented time). It's about two refreshes, around 17 ms at 120 Hz.
+
+**Game mode.** While one app with HDR on fills the display, MetalHDR captures in 8-bit instead of 16-bit (half the memory traffic; nothing on screen needs already-HDR detection) and makes its overlay solid, redrawing the whole screen, so the compositor doesn't blend it over the game. It switches on after the game has filled the screen for a second, and off as soon as anything else is visible.
 
 ## Known limits
 
@@ -28,7 +32,8 @@ Measured on an M5 Pro at 3456×2234: 0.6 ms of GPU time per frame for MetalHDR's
 
 - A keyboard shortcut to turn HDR on and off in full-screen games
 - Control per browser tab or site
-- Measured delay, and a low-delay mode
+- Less delay: presenting closer to the next refresh
+- HDR inside DXMT (CrossOver) for Windows games, with no capture delay
 
 ## Where things are
 

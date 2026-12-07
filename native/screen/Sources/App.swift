@@ -85,7 +85,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let ds = st["displays"] as? [[String: Any]] ?? []
             let fps = ds.compactMap { $0["fps"] as? Double }.max() ?? 0
             let ms = ds.compactMap { $0["gpuMs"] as? Double }.max() ?? 0
-            _ = add(String(format: "Running · %.0f fps · GPU %.1f ms", fps, ms), nil)
+            let delay = ds.compactMap { $0["delayMs"] as? Double }.max() ?? 0
+            _ = add(String(format: "Running · %.0f fps · GPU %.1f ms · delay %.0f ms", fps, ms, delay), nil)
+            if ds.contains(where: { $0["gameMode"] as? Bool == true }) {
+                let g = add("Game mode: on (a game fills the screen)", nil)
+                g.toolTip = "Lighter capture and a solid overlay while one app with HDR on fills the screen. Switches itself on and off."
+            }
         }
         m.addItem(.separator())
         if let a = frontApp, let b = a.metalHDRKey, a.processIdentifier != getpid() {

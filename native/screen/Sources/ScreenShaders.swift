@@ -66,18 +66,20 @@ fragment uint mask_fs(MaskOut in [[stage_in]]) {
 }
 
 // ---------------------------------------------------------------- FINAL
-struct ScrU { float2 size; float debandThr; float debandRadius; float showMask; float linearInput, _b, _c; };
+struct ScrU { float2 size; float debandThr; float debandRadius; float showMask; float linearInput, opaque, _c; };
+// Solid overlay (one game fills the screen): pixels we don't change are copied as they are.
+static float4 asIs(float4 c, bool lin_in) { return float4(lin_in ? c.rgb : toP3(srgbEotf(clamp(c.rgb, 0.0, 1.0))), 1.0); }
 
 fragment float4 scr_final(VsOut in [[stage_in]], texture2d<float> cap [[texture(0)]], texture2d<float> lumT [[texture(1)]],
                           texture2d<uint> mask [[texture(2)]], texture2d<float> meanT [[texture(3)]], constant ScrU &u [[buffer(0)]], constant Look *profs [[buffer(1)]]) {
   uint2 p = uint2(in.pos.xy);
   uint idx = mask.read(p).r;
   if (u.showMask > 0.5) return idx == 0 ? float4(0.0) : float4(0.0, 0.4, 0.0, 0.4);
-  if (idx == 0) return float4(0.0);
+  bool lin_in = u.linearInput > 0.5, solid = u.opaque > 0.5;
+  if (idx == 0) return solid ? asIs(cap.read(p), lin_in) : float4(0.0);
   // Deband in the capture's own format (cheap), then convert once.
   float4 c0 = cap.read(p);
-  bool lin_in = u.linearInput > 0.5;
-  if (lin_in && max(c0.r, max(c0.g, c0.b)) > 1.004) return float4(0.0);   // already HDR: the real pixels show through
+  if (lin_in && max(c0.r, max(c0.g, c0.b)) > 1.004) return solid ? asIs(c0, lin_in) : float4(0.0);   // already HDR: the real pixels show through
   Look f = profs[idx];
   float3 col = c0.rgb;
   if (f.deband > 0.5) {

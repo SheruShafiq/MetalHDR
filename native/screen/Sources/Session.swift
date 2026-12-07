@@ -45,6 +45,7 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
     let window: NSWindow
     let metalLayer = CAMetalLayer()
     private var stream: SCStream?
+    private var hdrConfig: SCStreamConfiguration?
     private let queue: DispatchQueue
     private let gpu = ScreenGPU.shared
     private(set) var pixelSize = (0, 0)
@@ -82,6 +83,9 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
         metalLayer.wantsExtendedDynamicRangeContent = true
         metalLayer.isOpaque = false
         metalLayer.framebufferOnly = true
+        // Two drawables, not three: a third lets finished frames queue for the compositor,
+        // which showed as 1-2 refreshes of extra delay.
+        if let n = ProcessInfo.processInfo.environment["METALHDR_DRAWABLES"].flatMap(Int.init) { metalLayer.maximumDrawableCount = n } else { metalLayer.maximumDrawableCount = 2 }
         metalLayer.contentsScale = screen.backingScaleFactor
         metalLayer.frame = v.bounds
         v.layer = metalLayer
@@ -139,6 +143,7 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         try await s.startCapture()
         stream = s
+        hdrConfig = cfg
         setStat(["format": fourcc(cfg.pixelFormat), "colorSpace": cfg.colorSpaceName as String])
     }
 
@@ -162,6 +167,9 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
               let raw = att[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete,
               let pb = CMSampleBufferGetImageBuffer(sb) else { return }
         frames += 1
+        // When the frame was on screen (mach time), to measure the delay we add.
+        if let t = att[.displayTime] as? UInt64 { shownAt[ObjectIdentifier(pb)] = Self.seconds(t) }
+        if shownAt.count > 16 { shownAt.removeAll() }
         render(pb)
     }
 
@@ -175,6 +183,14 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
     // behind it would add delay and take more of its time. The newest capture waits
     // instead and replaces older ones.
     private var inFlight = false, pending: CVPixelBuffer?, shownEmpty = false
+    // Delay: a frame on screen -> our processed copy of it on screen (ms, smoothed), and how
+    // much of that is ScreenCaptureKit handing it over.
+    private var shownAt: [ObjectIdentifier: Double] = [:]
+    private var delayMs = 0.0, captureMs = 0.0
+    static func seconds(_ mach: UInt64) -> Double {
+        var tb = mach_timebase_info_data_t(); mach_timebase_info(&tb)
+        return Double(mach) * Double(tb.numer) / Double(tb.denom) / 1e9
+    }
 
     private func render(_ pb: CVPixelBuffer) {
         lastPB = pb
@@ -202,7 +218,7 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
         let empty = onCount == 0 && !showMask
         if empty && shownEmpty { return }
         guard let drawable = metalLayer.nextDrawable(), let cmd = gpu.queue.makeCommandBuffer() else { return }
-        pipeline.encode(cap: capT, linear: linear, rects: rects, profiles: profiles, active: onCount > 0, showMask: showMask, target: drawable.texture, cmd: cmd)
+        pipeline.encode(cap: capT, linear: linear, rects: rects, profiles: profiles, active: onCount > 0, showMask: showMask, opaque: solid, target: drawable.texture, cmd: cmd)
         shownEmpty = empty
         inFlight = true
         cmd.addCompletedHandler { [weak self] c in
@@ -213,6 +229,14 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
                 if let next = self.pending { self.pending = nil; self.render(next) }
             }
         }
+        if let t0 = shownAt.removeValue(forKey: ObjectIdentifier(pb)) {
+            let got = Self.seconds(mach_absolute_time())
+            captureMs = captureMs * 0.9 + (got - t0) * 1000 * 0.1
+            drawable.addPresentedHandler { [weak self] d in
+                guard let self, d.presentedTime > 0 else { return }   // presentedTime is CACurrentMediaTime (mach) seconds
+                self.queue.async { self.delayMs = self.delayMs * 0.9 + (d.presentedTime - t0) * 1000 * 0.1 }
+            }
+        }
         cmd.present(drawable)
         cmd.commit()
         drawn += 1
@@ -221,7 +245,7 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
             fps = Double(drawn) / (now - lastFpsT); drawn = 0; lastFpsT = now
         }
         setStat(["size": [w, h], "fps": (fps * 10).rounded() / 10, "frames": frames, "gpuMs": (gpuMs * 100).rounded() / 100,
-                 "maskMs": (maskMs * 100).rounded() / 100, "windowsOn": onCount, "captureFormat": fourcc(pf), "linear": linear])
+                 "maskMs": (maskMs * 100).rounded() / 100, "delayMs": (delayMs * 10).rounded() / 10, "gameMode": gameMode, "captureMs": (captureMs * 10).rounded() / 10, "windowsOn": onCount, "captureFormat": fourcc(pf), "linear": linear])
     }
 
     // Window rectangles back to front, each with its app's profile slot (0 = off),
@@ -237,6 +261,39 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
     static let baseLevel = Int(CGWindowLevelForKey(.mainMenuWindow)) - 1
     private var level = baseLevel, raisedFor: pid_t = 0
     private var overlayNumber = 0
+
+    // Game mode: while one app with HDR on fills the display (a full-screen game), there's
+    // nothing else on screen to protect, so (1) the capture is 8-bit instead of 16-bit (half
+    // the memory traffic; already-HDR detection isn't needed) and (2) the overlay is solid:
+    // it redraws the whole screen, so the compositor doesn't blend it over the game.
+    // Switched after it has held for a moment, as switching costs a frame or two.
+    private var gameMode = false, gameSince = 0.0, solid = false
+    private func setGameMode(_ want: Bool) {
+        let now = CACurrentMediaTime()
+        if want == gameMode { gameSince = now; return }
+        if now - gameSince < (want ? 1.0 : 0.25) { return }
+        gameMode = want; gameSince = now
+        let env = ProcessInfo.processInfo.environment
+        Log.write("display \(displayID): game mode \(want ? "on" : "off")")
+        if env["METALHDR_GAME_SOLID"] != "0" {
+            solid = want
+            DispatchQueue.main.async { [window, metalLayer] in window.isOpaque = want; metalLayer.isOpaque = want }
+        }
+        if env["METALHDR_GAME_8BIT"] != "0", let base = hdrConfig, let s = stream {
+            let c = SCStreamConfiguration(preset: .captureHDRStreamLocalDisplay)
+            c.width = base.width; c.height = base.height; c.minimumFrameInterval = base.minimumFrameInterval
+            c.queueDepth = base.queueDepth; c.showsCursor = false; c.capturesAudio = false; c.ignoreShadowsDisplay = base.ignoreShadowsDisplay
+            if want {
+                c.captureDynamicRange = .SDR
+                c.pixelFormat = kCVPixelFormatType_32BGRA
+                c.colorSpaceName = CGColorSpace.sRGB
+            } else {
+                c.pixelFormat = base.pixelFormat
+                c.colorSpaceName = base.colorSpaceName
+            }
+            s.updateConfiguration(c) { e in if let e { Log.write("capture format change failed: \(e.localizedDescription)") } }
+        }
+    }
 
     // Some full-screen games and streams (SDL apps such as Moonlight, for one) put their
     // window above the menu bar, so above our overlay too. While such a window of an app
@@ -265,6 +322,23 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
             return pid != getpid() && !systemBundles.contains(b) && Store.shared.isEnabled(b, data: d)
         }
         raisedFor = want.pid
+        // Game mode: the front-most window under the overlay (ours, the menu bar and see-through
+        // ones aside) fills the display and belongs to the app in front, which has HDR on.
+        var game = false
+        for info in list {
+            guard let layer = info[kCGWindowLayer as String] as? Int, layer >= 0, layer < level,
+                  let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid != getpid(),
+                  info[kCGWindowOwnerName as String] as? String != "Window Server",
+                  (info[kCGWindowAlpha as String] as? Double ?? 1) > 0.01,
+                  let bd = info[kCGWindowBounds as String] as? NSDictionary, let b = CGRect(dictionaryRepresentation: bd) else { continue }
+            let r = b.intersection(pointBounds)
+            if r.isNull || r.width < 1 || r.height < 1 { continue }
+            let b2 = bundle(pid)
+            game = pid == Engine.shared.frontPID && r.width >= pointBounds.width - 1 && r.height >= pointBounds.height - 1
+                && !systemBundles.contains(b2) && Store.shared.isEnabled(b2, data: d)
+            break
+        }
+        setGameMode(game && d.master && !showMask)
         if want.level != level {
             level = want.level
             Log.write("display \(displayID): overlay at window level \(want.level)" + (want.pid != 0 ? ", above \(bundle(want.pid))" : ""))
@@ -339,7 +413,7 @@ final class ScreenPipeline {
         return t!
     }
 
-    func encode(cap: MTLTexture, linear: Bool, rects: [MaskRect], profiles: [ScrProfile], active: Bool, showMask: Bool, target: MTLTexture, cmd: MTLCommandBuffer) {
+    func encode(cap: MTLTexture, linear: Bool, rects: [MaskRect], profiles: [ScrProfile], active: Bool, showMask: Bool, opaque: Bool = false, target: MTLTexture, cmd: MTLCommandBuffer) {
         let w = cap.width, h = cap.height
         let lumT = tex(&lumTex, (w + 15) / 16, (h + 15) / 16, .r16Float)
         let mask = tex(&maskTex, w, h, .r8Uint)
@@ -381,10 +455,10 @@ final class ScreenPipeline {
             e.setVertexBytes(&size, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
             e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: rects.count)
         }
-        var u = ScrU(size: SIMD2(Float(w), Float(h)), debandThr: 3.0 / 255.0, debandRadius: Float(max(4, 16 * Double(h) / 1080)), showMask: showMask ? 1 : 0, linearInput: li)
+        var u = ScrU(size: SIMD2(Float(w), Float(h)), debandThr: 3.0 / 255.0, debandRadius: Float(max(4, 16 * Double(h) / 1080)), showMask: showMask ? 1 : 0, linearInput: li, b: opaque ? 1 : 0)
         var profs = profiles
         pass(target, gpu.pFinal, clear: true) { e in
-            if !active && !showMask { return }
+            if !active && !showMask && !opaque { return }
             e.setFragmentTexture(cap, index: 0); e.setFragmentTexture(lumT, index: 1); e.setFragmentTexture(mask, index: 2); e.setFragmentTexture(mean, index: 3)
             e.setFragmentBytes(&u, length: MemoryLayout<ScrU>.stride, index: 0)
             e.setFragmentBytes(&profs, length: MemoryLayout<ScrProfile>.stride * profs.count, index: 1)

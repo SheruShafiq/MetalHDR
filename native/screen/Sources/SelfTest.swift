@@ -72,12 +72,12 @@ enum SelfTest {
             MaskRect(r: SIMD4(20, 20, 780, 480), idx: 1, radius: 40),
             MaskRect(r: SIMD4(100, 300, 300, 480), idx: 0, radius: 0),
         ]
-        func render(_ cap: MTLTexture, linear: Bool, profile: ScrProfile) -> (Int, Int) -> [Float] {
+        func render(_ cap: MTLTexture, linear: Bool, profile: ScrProfile, opaque: Bool = false) -> (Int, Int) -> [Float] {
             let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: W, height: H, mipmapped: false)
             d.usage = [.renderTarget, .shaderRead]; d.storageMode = .shared
             let out = gpu.device.makeTexture(descriptor: d)!
             let cmd = gpu.queue.makeCommandBuffer()!
-            ScreenPipeline().encode(cap: cap, linear: linear, rects: rects, profiles: [off, profile], active: true, showMask: false, target: out, cmd: cmd)
+            ScreenPipeline().encode(cap: cap, linear: linear, rects: rects, profiles: [off, profile], active: true, showMask: false, opaque: opaque, target: out, cmd: cmd)
             cmd.commit(); cmd.waitUntilCompleted()
             var px = [Float16](repeating: 0, count: W * H * 4)
             out.getBytes(&px, bytesPerRow: W * 8, from: MTLRegionMake2D(0, 0, W, H), mipmapLevel: 0)
@@ -94,6 +94,11 @@ enum SelfTest {
             if linear { check(hdr[3] == 0, "\(name): already-HDR pixels (2.0) left alone", hdr) }
             check(at(200, 400)[3] == 0, "\(name): window of an app with HDR off in front stays untouched", at(200, 400))
             check(at(10, 10)[3] == 0 && at(790, 250)[3] == 0, "\(name): outside windows untouched")
+            // Solid overlay (game mode): outside the processed windows the capture is copied as it is.
+            let so = render(capture(linear: linear), linear: linear, profile: profFlat, opaque: true)
+            let want: Float = 0.215   // the corner is outside every window, in the 50% grey column
+            check(so(10, 10)[3] == 1 && abs(so(10, 10)[1] - want) < 0.005 && abs(so(150, 100)[1] - at(150, 100)[1]) < 0.001,
+                  "\(name): solid overlay copies untouched pixels as they are, processes the rest the same", [so(10, 10), so(150, 100)])
             check(at(24, 24)[3] == 0 && at(60, 60)[3] == 1, "\(name): rounded corner: outside the arc untouched, inside processed", [at(24, 24), at(60, 60)])
         }
         // Spec pop / deband on: flat areas must not change (no neighbourhood artefacts).

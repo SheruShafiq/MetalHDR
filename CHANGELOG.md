@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.5 (2026-12-07)
+
+- Game mode: while one game fills the screen, MetalHDR captures at half the data and draws a solid overlay, for steadier frame times and less GPU cost. The menu shows when it's on.
+- Less delay: one refresh less waiting in the display queue.
+- The menu shows the delay MetalHDR adds.
+
 ## 0.9.4 (2026-12-07)
 
 - A new default look: shadows keep their detail and sit a little brighter than SDR, and colours look natural. The HDR sliders are gentler at their extremes: Contrast no longer crushes shadows to black, and Colorful highlights and Wide color no longer make colours glow.
