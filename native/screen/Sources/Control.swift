@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import QuartzCore
 
 // A Unix socket for scripts and tests: one JSON request per connection, one
 // JSON reply.
@@ -9,6 +10,8 @@ import Foundation
 //   {"cmd":"forget","bundle":"…"}                            remove an app's own entry (back to the default)
 //   {"cmd":"master","on":false}
 //   {"cmd":"mask","on":true}                                 tint the pixels HDR applies to
+//   {"cmd":"direct","bundle":"…","on":true}                  zero delay while that app fills the screen (Direct.swift)
+//   {"cmd":"boost","bundle":"…","on":true}                   backlight boost while that app fills the screen (Backlight.swift)
 //   {"cmd":"set","bundle":"…"|null,"settings":{…}}           default / an app's own settings
 //   {"cmd":"quit"}
 //   {"cmd":"snapshot","path":"/x.exr","region":[x,y,w,h]}   HDR screenshot, overlay included
@@ -81,6 +84,12 @@ enum Control {
             Store.shared.data.master = r["on"] as? Bool ?? true
         case "default":
             Store.shared.data.defaultEnabled = r["on"] as? Bool ?? false
+        case "direct":
+            guard let b = r["bundle"] as? String else { throw AppError("bundle?") }
+            Store.shared.setDirect(b, r["on"] as? Bool ?? true, name: nil)
+        case "boost":
+            guard let b = r["bundle"] as? String else { throw AppError("bundle?") }
+            Store.shared.setBoost(b, r["on"] as? Bool ?? true, name: nil)
         case "mask":
             Engine.shared.showMask = r["on"] as? Bool ?? false
         case "set":
@@ -104,6 +113,25 @@ enum Control {
             var region: CGRect? = nil
             if let a = r["region"] as? [Double], a.count == 4 { region = CGRect(x: a[0], y: a[1], width: a[2], height: a[3]) }
             return ["ok": true, "snapshot": try await Engine.shared.snapshot(path: path, region: region)]
+        case "forceDirect":
+            var st = StoreData.initialDefaults
+            if let j = r["settings"], let d = try? JSONSerialization.data(withJSONObject: j), let t = try? JSONDecoder().decode(Settings.self, from: d) { st = t }
+            Probe.forceSettings = st
+            Probe.forceBoost = r["boost"] as? Bool ?? false
+            Probe.forceDirectUntil = CACurrentMediaTime() + (r["seconds"] as? Double ?? 3)
+            return ["ok": true]
+        case "probe":
+            if r["flash"] as? Bool == true { return try await FlashLog.run(r) }
+            if r["ab"] != nil { return try await PaceLog.ab(r) }
+            if r["pace"] as? String == "start" { try await PaceLog.start(); return ["ok": true] }
+            if let m = r["mark"] as? String { PaceLog.mark(m); return ["ok": true] }
+            if r["pace"] as? String == "stop" { await PaceLog.stop(r["path"] as? String); return ["ok": true] }
+            if let pid = r["front"] as? Int {   // treat this process as the app in front (a stand-in game that doesn't take the keyboard)
+                Engine.shared.frontPID = pid == 0 ? (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0) : pid_t(pid)   // 0 = back to the real one
+                Engine.shared.sessions.values.forEach { $0.refresh() }
+                return ["ok": true]
+            }
+            return try await (r["cost"] as? Bool == true ? Probe.cost(r) : Probe.run(r))
 #endif
         default:
             throw AppError("unknown command \(cmd)")

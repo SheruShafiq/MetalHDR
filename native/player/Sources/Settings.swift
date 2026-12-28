@@ -19,6 +19,11 @@ struct Settings: Codable, Equatable {
     var vsr = -1                 // -1 auto, 0 off, 1...4
     var upscaler = "neural"      // 'neural' (ArtCNN, Core ML) | 'classic' (FSR 1-style) | 'apple' (VideoToolbox super resolution on brightness); the first two fall back to classic
     var neuralUnits = "ane"      // where the network runs: 'ane' (Neural Engine) | 'gpu'
+    var hdrVideo = "native"      // player: how HDR10 / HLG / Dolby Vision films are shown: 'native' (the film's own HDR) | 'metalhdr' | 'sdr'
+    var subSize = 100.0          // subtitles (player): 50...200 %
+    var subPosition = 6.0        // height above the picture's bottom edge, %
+    var subBrightness = 90.0     // % of SDR white
+    var subStyle = "outline"     // outline | box
     var view = "normal"          // normal | split | edr-test
     var showHud = false
     var lookVersion = 3          // see load()
@@ -48,7 +53,9 @@ struct Settings: Codable, Equatable {
         get(.contrast, &contrast); get(.saturation, &saturation); get(.brightnessAuto, &brightnessAuto); get(.brightness, &brightness)
         get(.display, &display); get(.customSdrMax, &customSdrMax); get(.colorfulHighlights, &colorfulHighlights)
         get(.wideColor, &wideColor); get(.specularPop, &specularPop); get(.deband, &deband); get(.vsr, &vsr)
-        get(.upscaler, &upscaler); get(.neuralUnits, &neuralUnits); get(.view, &view); get(.showHud, &showHud); get(.lookVersion, &lookVersion)
+        get(.upscaler, &upscaler); get(.neuralUnits, &neuralUnits); get(.view, &view); get(.hdrVideo, &hdrVideo)
+        get(.subSize, &subSize); get(.subPosition, &subPosition); get(.subBrightness, &subBrightness); get(.subStyle, &subStyle)
+        get(.showHud, &showHud); get(.lookVersion, &lookVersion)
     }
 }
 
@@ -118,7 +125,7 @@ func lookFor(_ s: Settings, _ live: LiveDisplay?) -> LookOnDisplay {
 
 // The parameters of look() (Shaders.swift), the shared picture. peak and midGrey are
 // relative to SDR white. Contrast 0 keeps SDR's shadows (only near-black stays black).
-struct Look {
+struct Look: Equatable {
     var gamma: Float = 1, paperWhite: Float = 1, pRel: Float = 1, peak: Float = 1
     var saturation: Float = 1, colorMix: Float = 0, wideColor: Float = 0, specPop: Float = 0
     var toe: Float = 0, black: Float = 0, areaLimit: Float = 0, deband: Float = 0

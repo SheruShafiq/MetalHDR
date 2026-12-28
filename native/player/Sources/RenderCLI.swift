@@ -92,16 +92,20 @@ enum RenderCLI {
 
     static func fourcc(_ v: OSType) -> String { String(format: "%c%c%c%c", (v >> 24) & 255, (v >> 16) & 255, (v >> 8) & 255, v & 255) }
 
-    // First frame at or after `at`, as 420v YCbCr (what the player gets from AVPlayer).
+    // First frame at or after `at`, as YCbCr (what the player gets from AVPlayer: 8-bit, or 10-bit for HDR).
     static func decodeFrames(_ path: String, at: Double, count: Int) -> [(CVPixelBuffer, CMTime)] {
         let asset = AVURLAsset(url: URL(fileURLWithPath: path))
         let sem = DispatchSemaphore(value: 0)
-        var track: AVAssetTrack?
-        Task { track = try? await asset.loadTracks(withMediaType: .video).first; sem.signal() }
+        var track: AVAssetTrack?, hdr = false
+        Task {
+            track = try? await asset.loadTracks(withMediaType: .video).first
+            hdr = PlaybackEngine.hdrKind((try? await track?.load(.formatDescriptions)) ?? []) != nil
+            sem.signal()
+        }
         sem.wait()
         guard let track, let reader = try? AVAssetReader(asset: asset) else { return [] }
         let out = AVAssetReaderTrackOutput(track: track, outputSettings: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferPixelFormatTypeKey as String: hdr ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             kCVPixelBufferMetalCompatibilityKey as String: true,
             kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
         ])

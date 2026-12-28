@@ -12,11 +12,21 @@ import Foundation
 // takes much longer, and the window shows the progress.
 enum Prepare {
     static let cacheDir: URL = {
-        let d = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("com.metalhdr.player", isDirectory: true)
+        // Tests use their own folder: only the last few copies are kept, so they'd push out the user's films.
+        let d = ProcessInfo.processInfo.environment["METALHDR_PLAYER_CACHE"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("com.metalhdr.player", isDirectory: true)
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         return d
     }()
     static let keep = 3
+
+    // Names a file's cached copies: changes when the file does.
+    static func key(_ path: String) throws -> String {
+        let attrs = try FileManager.default.attributesOfItem(atPath: path)
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return SHA256.hash(data: Data("\(path)|\(size)|\(mtime)".utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+    }
 
     static func run(_ path: String, progress: @escaping (String) -> Void) async throws -> URL {
         // ffmpeg runs for as long as it takes: keep it off Swift's cooperative threads.
@@ -26,10 +36,7 @@ enum Prepare {
     }
 
     static func runSync(_ path: String, progress: @escaping (String) -> Void) throws -> URL {
-        let attrs = try FileManager.default.attributesOfItem(atPath: path)
-        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let key = SHA256.hash(data: Data("\(path)|\(size)|\(mtime)".utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+        let key = try key(path)
         let out = cacheDir.appendingPathComponent("\(key).mp4")
         if FileManager.default.fileExists(atPath: out.path) {
             try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: out.path)
@@ -62,7 +69,7 @@ enum Prepare {
             if let t = a["title"] as? String, !t.isEmpty { args += ["-metadata:s:a:\(i)", "title=\(t)"] }
             args += ["-disposition:a:\(i)", (a["index"] as? Int) == (info["defaultAudio"] as? Int) ? "default" : "0"]
         }
-        let tmp = cacheDir.appendingPathComponent(".\(key).part.mp4")
+        let tmp = cacheDir.appendingPathComponent(".\(key).\(getpid()).part.mp4")
         args += ["-sn", "-dn", "-map_chapters", "0", "-f", "mp4", "-progress", "pipe:1", "-nostats", tmp.path]
 
         let what = converting ? "Converting the video (\(vcodec.uppercased()) → HEVC)" : "Preparing the file"
@@ -94,7 +101,8 @@ enum Prepare {
             let e = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             throw PlayerError("ffmpeg couldn't convert it: \(e.split(separator: "\n").last ?? "")")
         }
-        try FileManager.default.moveItem(at: tmp, to: out)
+        if FileManager.default.fileExists(atPath: out.path) { try? FileManager.default.removeItem(at: tmp) }   // another player made it meanwhile
+        else { try FileManager.default.moveItem(at: tmp, to: out) }
         trim()
         return out
     }

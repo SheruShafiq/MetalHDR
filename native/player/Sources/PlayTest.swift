@@ -14,9 +14,12 @@ enum PlayTest {
         let seconds = Double(arg("--seconds") ?? "") ?? 2
         var settings = Settings()
         if let j = arg("--settings"), let d = j.data(using: .utf8), let s = try? JSONDecoder().decode(Settings.self, from: d) { settings = s }
+        SettingsStore.shared.value = settings   // in memory only (Prefs.testing)
         let engine: PlaybackEngine
         do { engine = try PlaybackEngine(); engine.renderer.neural.waitForLoad = true } catch { print(jsonString(["ok": false, "error": "\(error)"])); return 1 }
-        UserDefaults.standard.removeObject(forKey: "pos:\(path)")
+        // --sub <language | s4 | off>, --audio <language>: as if chosen earlier.
+        if let v = arg("--sub") { v.hasPrefix("s") && Int(v.dropFirst()) != nil ? Prefs.set(v, "sub:\(path)") : Prefs.set(v, "subLang") }
+        if let v = arg("--audio") { Prefs.set(v, "audioLang") }
         var statuses: [String] = []
         engine.onStatus = { statuses.append($0) }
 
@@ -54,7 +57,7 @@ enum PlayTest {
             }
             engine.player.pause()
             // HDR sources bypass the pipeline: report the player's clock instead.
-            let pts = engine.hdrSource == nil && engine.framePTS.isValid ? engine.framePTS.seconds : engine.player.currentTime().seconds
+            let pts = engine.processing && engine.framePTS.isValid ? engine.framePTS.seconds : engine.player.currentTime().seconds
             return (n, pts.isFinite ? pts : -1, n > 0 ? gpu / Double(n) : 0)
         }
         let (n1, pts1, gpu1) = play(seconds)
@@ -66,20 +69,34 @@ enum PlayTest {
         while !seekOK, Date().timeIntervalSince(ts) < 5 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
         let (n2, pts2, _) = play(min(1, seconds))
 
-        var audio: [String] = []
-        var audioDone = false
-        Task {
-            if let (_, opts) = await engine.audioOptions() { audio = opts.map { $0.displayName } }
-            audioDone = true
+        // The track list, and the chosen subtitles read out of the file.
+        let ti = Date()
+        while !engine.infoLoaded || engine.subtitlesLoading || (engine.subtitle != nil && engine.cues.isEmpty), Date().timeIntervalSince(ti) < 10 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        let cues = engine.cues.prefix(20).map { c -> [String: Any] in
+            var d: [String: Any] = ["start": c.start, "end": c.end, "text": c.plain, "align": c.align]
+            if case .picture(let p) = c.body { d["objects"] = p.objects.map { o in [o.x, o.y, o.w, o.h] }; d["decodes"] = p.objects.allSatisfy { PGS.image($0, p.palette) != nil } }
+            return d
         }
-        while !audioDone { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        // Switching the picture while paused: the renderer must get a frame, and give the film back.
+        var switched: [Bool] = []
+        if engine.hdrSource != nil, engine.canProcess {
+            for m in ["metalhdr", "native"] {
+                var s2 = settings; s2.hdrVideo = m
+                engine.applyPicture(s2)
+                let t = Date()
+                while m == "metalhdr", engine.frame == nil, Date().timeIntervalSince(t) < 3 { RunLoop.main.run(until: Date().addingTimeInterval(0.01)); engine.pull(hostTime: CACurrentMediaTime()) }
+                switched.append(m == "metalhdr" ? engine.frame != nil : !engine.processing)
+            }
+        }
         let st = engine.renderer.stats
         print(jsonString([
             "ok": true, "openMs": Int(openMs), "prepared": engine.prepared, "status": statuses,
             "hdrSource": engine.hdrSource ?? NSNull(), "natural": [engine.naturalSize.width, engine.naturalSize.height],
             "duration": dur.isFinite ? dur : 0, "frames": n1, "lastPts": pts1, "gpuMs": gpu1,
             "seekTo": mid, "framesAfterSeek": n2, "ptsAfterSeek": pts2,
-            "upscaler": st.upscaler, "level": st.level, "source": [st.source.0, st.source.1], "audioTracks": audio,
+            "upscaler": st.upscaler, "level": st.level, "source": [st.source.0, st.source.1], "audioTracks": engine.audioTracks.map(\.label), "audio": engine.currentAudio ?? -1,
+            "subtitles": engine.subtitles.map { ["id": $0.id, "label": $0.label, "usable": $0.usable] as [String: Any] }, "subtitle": engine.subtitle?.id ?? "off", "cueCount": engine.cues.count, "cues": Array(cues),
+            "chapters": engine.chapters.map(\.title), "switched": switched,
             "status_ok": engine.player.currentItem?.status == .readyToPlay,
         ]))
         return 0

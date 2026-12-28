@@ -54,7 +54,7 @@ To adjust the picture, choose **Settings…** in the same menu. The [guide](docs
 
 - Protected video (Netflix, Apple TV+) appears black. Leave HDR off for those apps.
 - Screenshots and screen sharing can include the HDR effect.
-- MetalHDR adds about two screen refreshes of delay (around 17 ms at 120 Hz). You'll notice it in fast games such as fighting and competitive shooters; consider turning HDR off for those.
+- MetalHDR adds about two screen refreshes of delay (around 17 ms at 120 Hz). You'll notice it in fast games such as fighting and competitive shooters. The experimental Zero Delay mode (see the [guide](docs/guide.md#games)) is built to avoid it in full-screen games.
 - MetalHDR doesn't modify games or read their memory. Anti-cheat systems set their own rules about overlays, though, so check before playing online.
 
 ## Build it yourself

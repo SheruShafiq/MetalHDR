@@ -22,7 +22,11 @@ final class Engine {
     private(set) var sessions: [CGDirectDisplayID: DisplaySession] = [:]
     private(set) var running = false
     private(set) var lastError: String?
+#if METALHDR_DEBUG
+    var frontPID: pid_t = 0   // the app in front (a test can name another: {"cmd":"probe","front":pid})
+#else
     private(set) var frontPID: pid_t = 0   // the app in front
+#endif
     private var starting = false
     private var liveTimer: Timer?
     var showMask = false { didSet { sessions.values.forEach { $0.showMask = showMask; $0.refresh() } } }
@@ -203,11 +207,14 @@ final class Engine {
         guard let ctx = CGContext(data: &px, width: w, height: h, bitsPerComponent: 32, bytesPerRow: w * 16, space: cs,
                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.floatComponents.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) else { throw AppError("no context") }
         ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
-        let r = region.map { CGRect(x: $0.minX * Double(w), y: $0.minY * Double(h), width: $0.width * Double(w), height: $0.height * Double(h)).integral }
-            ?? CGRect(x: 0, y: 0, width: w, height: h)
+        // The region is in fractions of the picture (0...1). One that misses the picture measures nothing (it used to stop the app).
+        let whole = CGRect(x: 0, y: 0, width: w, height: h)
+        let asked = region.map { CGRect(x: $0.minX * Double(w), y: $0.minY * Double(h), width: $0.width * Double(w), height: $0.height * Double(h)).integral } ?? whole
+        let hit = asked.intersection(whole)
+        let r = hit.isNull ? CGRect.zero : hit
         var mx: Float = 0, sum: Float = 0, n = 0, above = 0
-        for y in Int(r.minY)..<min(h, Int(r.maxY)) {
-            for x in Int(r.minX)..<min(w, Int(r.maxX)) {
+        for y in Int(r.minY)..<Int(r.maxY) {
+            for x in Int(r.minX)..<Int(r.maxX) {
                 let i = (y * w + x) * 4
                 let m = max(px[i], px[i + 1], px[i + 2])
                 mx = max(mx, m); sum += px[i + 1]; n += 1

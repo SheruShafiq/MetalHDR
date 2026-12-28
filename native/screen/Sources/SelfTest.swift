@@ -185,6 +185,15 @@ enum SelfTest {
         check(level([win(7, shield, disp)], on: false) == base, "app with HDR off: overlay stays")
         check(level([win(8, shield, disp)]) == base, "another app's window over the screen: overlay stays")
         check(level([win(7, 101, CGRect(x: 100, y: 30, width: 300, height: 500))]) == base, "open menu: overlay stays")
+        // Zero delay needs a window of the app in front over the whole display.
+        check(DisplaySession.fills([win(8, 25, CGRect(x: 0, y: 0, width: 400, height: 80)), win(7, wineTop, disp)], pid: 7, display: disp), "zero delay: a game filling the display counts, with a small window of another app over it")
+        check(!DisplaySession.fills([win(7, 0, CGRect(x: 0, y: 33, width: 1728, height: 1084))], pid: 7, display: disp), "zero delay: a maximized window below the menu bar doesn't count")
+        check(!DisplaySession.fills([win(8, 0, disp)], pid: 7, display: disp), "zero delay: another app's full-screen window doesn't count")
+        check(DisplaySession.largest([win(7, 27, CGRect(x: 300, y: 200, width: 900, height: 600)), win(7, 0, CGRect(x: 0, y: 0, width: 40, height: 20)), win(8, 0, disp)], pid: 7) == "largest window 900x600 at level 27",
+              "zero delay: the log names the game's largest window when it leaves")
+        check(DisplaySession.largest([win(8, 0, disp)], pid: 7) == "no window on screen", "zero delay: the log says when the game has no window")
+        check(DisplaySession.directSettle(afterStay: 2) > DisplaySession.directSettle(afterStay: 60) && DisplaySession.directSettle(afterStay: 60) >= 0.5,
+              "zero delay: waits longer to come back after a short stay, and never comes on the moment a window fills the screen")
 
         // Speed at the display's resolution.
         var timing: [String: Any] = [:]
@@ -204,6 +213,66 @@ enum SelfTest {
             }
             ms = Array(ms.dropFirst(5)).sorted()
             timing = ["size": [w, h], "gpuMsMedian": (ms[ms.count / 2] * 100).rounded() / 100, "refreshHz": mode.refreshRate]
+        }
+        // Zero delay (Direct.swift): the compositor's gain curve against look()'s own curve.
+        for (name, t) in [("default look", s), ("peak 1000", { var t = s; t.peakNits = 1000; return t }()), ("middle grey 200", { var t = s; t.midGreyNits = 200; return t }())] {
+            let f = flat(t), p = DirectLook.gain(f)
+            var worst = 0.0, rising = true, last = 0.0
+            for i in 8...255 {
+                let y = DirectLook.lin(Double(i) / 255), got = DirectLook.shown(y, f)
+                worst = max(worst, abs(got / DirectLook.tone(y, f) - 1))
+                if got < last { rising = false }
+                last = got
+            }
+            check(worst < 0.1 && rising, "zero delay, \(name): within 10% of the look's curve, always rising", "worst \((worst * 1000).rounded() / 10)%, curve \(p.map { ($0 * 1000).rounded() / 1000 })")
+            check(abs(DirectLook.shown(1, f) - Double(f.peak)) < 0.01, "zero delay, \(name): white lands on the peak", DirectLook.shown(1, f))
+        }
+        do {   // the gain map of a grey is grey, and its rows add up to 1 (no colour cast, no extra gain)
+            var f = flat(s); f.colorMix = 0.3
+            let m = DirectLook.matrix(f)
+            check((0..<3).allSatisfy { r in abs(m[r * 5] + m[r * 5 + 1] + m[r * 5 + 2] - 1) < 1e-5 } && m[18] == 1, "zero delay: the gain map's colour mix keeps greys grey")
+        }
+        do {   // the second layer: saturation as a colour matrix, and the bright-screen limit
+            var f = flat(s)
+            let m = DirectLook.saturationMatrix(1.3)
+            check((0..<3).allSatisfy { r in abs(m[r * 5] + m[r * 5 + 1] + m[r * 5 + 2] - 1) < 1e-5 } && m[0] > 1 && m[1] < 0, "zero delay: more saturation keeps greys grey and pushes colours apart")
+            f.saturation = 1; f.wideColor = 0
+            let plain = DirectLook.saturation(f)
+            f.wideColor = 0.5
+            let wide = DirectLook.saturation(f)
+            f.saturation = 0
+            check(plain > 1 && plain < 1.15 && wide > plain && wide < 1.3 && DirectLook.saturation(f) == 0, "zero delay: Saturation and Wide color become one modest colour gain; Saturation at its lowest is grey", "plain \(plain), wide \(wide)")
+            check(DirectLook.limited(0.6, 0.55) == 0.6 && abs(DirectLook.limited(2.6, 0.55) - 1.72) < 0.01, "zero delay: the bright-screen limit leaves a normal picture alone and dims a white screen")
+            var off = Look.off
+            check(!DirectLook.needsColor(off), "zero delay: with the look off there is no second layer")
+            off.peak = 2; off.areaLimit = 0.55
+            check(DirectLook.needsColor(off), "zero delay: an HDR look gets the second layer for its bright-screen limit")
+        }
+        do {   // which route an app that fills the screen gets
+            typealias D = DisplaySession
+            check(D.form(enabled: false, boost: true, direct: true) == .aside, "full screen: an app with HDR off is left alone, whatever else is ticked")
+            check(D.form(enabled: true, boost: false, direct: true) == .filter && D.form(enabled: true, boost: true, direct: false) == .boost, "full screen: zero delay and backlight boost as chosen")
+            check(D.form(enabled: true, boost: false, direct: false) == nil, "full screen: otherwise the normal route")
+            check([nil, 0, 0.5].allSatisfy { D.route(.filter, still: $0, wait: 0.6) == .waiting && D.route(.boost, still: $0, wait: 0.6) == .waiting },
+                  "zero delay: a zero delay or boost app in front never gets the capture route, whatever its window does")
+            check(D.route(.filter, still: 0.7, wait: 0.6) == .filter && D.route(.boost, still: 0.7, wait: 0.6) == .boost, "zero delay: comes on once the window has held still")
+            check(D.route(.aside, still: nil, wait: 0.6) == nil && D.route(.aside, still: 1, wait: 0.6) == .aside, "standing aside: only while the app fills the screen")
+            check(D.route(nil, still: nil, wait: 0.6) == nil && D.route(nil, still: 60, wait: 0.6) == nil, "other apps keep the normal route")
+            check(D.passesOver("com.apple.UserNotificationCenter") && D.passesOver("com.apple.Spotlight") && !D.passesOver("com.apple.loginwindow") && !D.passesOver("net.whatsapp.WhatsApp"),
+                  "zero delay: a system alert or Spotlight over the game doesn't end it; the lock screen or another app does")
+        }
+        do {   // backlight boost: when to write, and how much
+            typealias B = Backlight
+            check(B.step(cap: 720, ours: nil, stillFor: 1, settle: 0.25, peak: 1600) == .write(1000), "backlight boost: with macOS's own limit at rest, asks for 1000 nits and no more")
+            check(B.step(cap: 600, ours: nil, stillFor: 1, settle: 0.25, peak: 1600) == .write(1000), "backlight boost: SDR white at full brightness lands on 1000 nits")
+            if case .write(let t) = B.step(cap: 360, ours: nil, stillFor: 1, settle: 0.25, peak: 1600) { check(abs(t - 600) < 0.01, "backlight boost: follows the brightness keys (a dimmer screen gets a lower limit)", t) }
+            else { check(false, "backlight boost: follows the brightness keys (a dimmer screen gets a lower limit)") }
+            check(B.step(cap: 1600, ours: nil, stillFor: 60, settle: 0.25, peak: 1600) == .wait && B.step(cap: 990, ours: nil, stillFor: 60, settle: 0.25, peak: 1600) == .wait,
+                  "backlight boost: waits while HDR holds the limit up, and never lowers it")
+            check(B.step(cap: 900, ours: nil, stillFor: 0.1, settle: 0.25, peak: 1600) == .wait, "backlight boost: doesn't write while macOS is still ramping")
+            check(B.step(cap: 1000, ours: 1000, stillFor: 60, settle: 0.25, peak: 1600) == .wait, "backlight boost: leaves its own limit alone")
+            check(B.step(cap: 720, ours: 1000, stillFor: 1, settle: 0.25, peak: 1600) == .write(1000), "backlight boost: writes again after macOS took the limit back")
+            check(B.step(cap: 400, ours: nil, stillFor: 60, settle: 0.25, peak: 500) == .stop, "backlight boost: not on a panel without the peak for it")
         }
         // Window list read (what the mask is built from, per frame; no permission needed for bounds).
         let t0 = CACurrentMediaTime()

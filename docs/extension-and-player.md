@@ -93,10 +93,13 @@ It builds `/Applications/MetalHDR Helper.app` (and, on macOS 26, `/Applications/
 `/Applications/MetalHDR Player.app` is a native Metal video player (in `native/player/`). It runs the extension's pipeline, ported from WGSL to Metal: deblock, deband, FSR-style upscale, sharpen, then SDR→HDR with the same curve. It draws into an EDR `CAMetalLayer` (linear extended Display P3), so highlights go above SDR white without a browser in between.
 
 - Opens anything: AVFoundation decodes on the Media Engine. Files it can't open (MKV, AVI, DTS, MPEG-2, …) are converted once with ffmpeg first, and the window shows progress. Video Apple decodes and AC-3/E-AC-3/AAC audio are copied; the rest becomes HEVC / lossless ALAC. Copies are cached in `~/Library/Caches/com.metalhdr.player` (the last 3).
-- HDR10, HLG and Dolby Vision files skip the pipeline and use macOS's own HDR rendering.
+- **Picture** (H): for HDR10, HLG and Dolby Vision films, choose the video's own HDR (shown by macOS, the default), MetalHDR or SDR, also while playing. For MetalHDR, the 10-bit HDR signal is first brought to what an SDR version would look like (100-nit white, highlights rolled off) and then expanded like any SDR video. Split compare (S) shows the video's own HDR on the left and MetalHDR on the right. Dolby Vision profile 5 has no HDR10 base, so only macOS can show it.
+- **Subtitles** (C): every SRT, ASS, WebVTT, MP4 text and Blu-ray (PGS) track in the file, plus `.srt`, `.vtt`, `.ass` and `.sup` files: found beside the video (or in `Subs`), dropped on the window, or added from the menu. Size, height, brightness, outline or box, and timing (G / ⇧G) can be changed. ASS keeps its placement and colours, not its animations. DVD and DVB picture subtitles aren't supported.
+- **Audio** (A): tracks by language, name and format. The player remembers the audio and subtitle languages you chose.
+- Chapters, speed (0.25–3×), zoom and aspect ratio, repeat, jump to time, stay on top, and a preview picture over the timeline. Right-click the video for everything.
 - Open with **File ▸ Open**, by dropping files on the window, or with Finder's **Open With ▸ MetalHDR Player**. Several files make a playlist. It remembers where you stopped.
-- Settings are in a panel (⌘,) with the same controls as the popup. **Follow macOS brightness** reads the real SDR white from the display, like the helper does.
-- Keys: Space play, ←/→ 5 s, J/L 10 s, `,`/`.` frame step, ↑/↓ volume, M mute, F full screen, N/P next/previous file, H HDR on/off, S split compare, V super-resolution level, U upscaler, I stats overlay. U cycles Neural / Classic / Apple.
+- Settings are in a panel (⌘,) with the popup's controls and the subtitles' look. **Follow macOS brightness** reads the real SDR white from the display, like the helper does.
+- Keys: Space play, ←/→ 5 s, J/L 10 s, `,`/`.` frame step, ↑/↓ volume, M mute, F full screen, N/P next/previous file, 0–9 jump to 0–90 %, ⇧←/⇧→ chapters, `[`/`]` speed, T jump to time, C subtitles, A audio track, G/⇧G subtitles later/sooner, Z zoom, H picture, S split compare, V super-resolution level, U upscaler, I stats overlay. U cycles Neural / Classic / Apple.
 
 **Upscalers.** Three are available; Neural is the default, as in the extension:
 
@@ -119,7 +122,7 @@ It builds `/Applications/MetalHDR Helper.app` (and, on macOS 26, `/Applications/
   - **Limits:** sources up to 1280 px wide at 1.5×, 960 at 2× and 480 at 4×, so 1080p never uses it.
   - **Apple's HQ scaler** (`VTSuperResolutionScaler`): 4× only, about 38 ms per frame, and no sharper.
 
-Build without installing: `native/player/build.sh`. Tests: `node test/native-player.mjs` (headless: curve parity with the extension, offscreen renders, playback of every test file, upscaler PSNR including Neural vs Classic).
+Build without installing: `native/player/build.sh`. Tests: `node test/native-player.mjs` (headless: curve parity with the extension, offscreen renders, playback of every test file, subtitles and tracks, upscaler PSNR including Neural vs Classic); add `curve`, `render`, `play`, `tracks` or `fidelity` to run one part. `--ui-shot` draws the player's window to a PNG without opening it (see `UIShot.swift`).
 
 ## Try it in Chrome
 
@@ -139,5 +142,5 @@ Build without installing: `native/player/build.sh`. Tests: `node test/native-pla
 
 ## Roadmap
 
-- **Native player:** subtitles, progressive conversion (start playing while ffmpeg converts), and running the network ahead of display (it currently blocks the frame for 1–9 ms).
+- **Native player:** progressive conversion (start playing while ffmpeg converts), and running the network ahead of display (it currently blocks the frame for 1–9 ms).
 - **Phase 2:** fine-tune the ArtCNN architecture (or train an HDR network) on compressed video, so the network also removes YouTube's artifacts; `MetalHdrNet` already runs any network of that shape from a JSON file.

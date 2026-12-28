@@ -10,6 +10,8 @@ struct AppProfile: Codable, Equatable {
     var enabled: Bool
     var custom: Settings?
     var name: String?
+    var direct: Bool?   // zero delay while this app fills the screen (Direct.swift); experimental, off unless chosen
+    var boost: Bool?    // backlight boost while this app fills the screen (Backlight.swift); one or the other
 }
 
 struct StoreData: Codable, Equatable {
@@ -89,6 +91,36 @@ final class Store {
         s.brightnessAuto = d.defaults.brightnessAuto; s.brightness = d.defaults.brightness
         s.display = d.defaults.display; s.customSdrMax = d.defaults.customSdrMax
         return s
+    }
+
+    func isDirect(_ bundle: String?, data d: StoreData? = nil) -> Bool {
+        guard let b = bundle else { return false }
+        return (d ?? data).apps[b]?.direct ?? false
+    }
+
+    func setDirect(_ bundle: String, _ on: Bool, name: String?) {
+        var d = data
+        var p = d.apps[bundle] ?? AppProfile(enabled: d.defaultEnabled, custom: nil, name: name)
+        p.direct = on ? true : nil
+        if on { p.boost = nil }
+        if let name { p.name = name }
+        d.apps[bundle] = p
+        data = d
+    }
+
+    func isBoost(_ bundle: String?, data d: StoreData? = nil) -> Bool {
+        guard let b = bundle else { return false }
+        return (d ?? data).apps[b]?.boost ?? false
+    }
+
+    func setBoost(_ bundle: String, _ on: Bool, name: String?) {
+        var d = data
+        var p = d.apps[bundle] ?? AppProfile(enabled: d.defaultEnabled, custom: nil, name: name)
+        p.boost = on ? true : nil
+        if on { p.direct = nil }
+        if let name { p.name = name }
+        d.apps[bundle] = p
+        data = d
     }
 
     func setEnabled(_ bundle: String, _ on: Bool, name: String?) {

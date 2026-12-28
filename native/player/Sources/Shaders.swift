@@ -39,15 +39,47 @@ struct YuvU {
   float fullRange;  // 1 = full range, 0 = video range
   float kr, kb;     // matrix coefficients (BT.709: 0.2126 / 0.0722, BT.601: 0.299 / 0.114)
   float bits;       // 8 or 10 (both planes are read as normalized)
-  float2 _pad;
+  float transfer;   // 0 = SDR, 1 = PQ (HDR10), 2 = HLG
+  float _pad;
 };
+
+// An HDR film's signal -> the SDR signal its SDR version would have (100-nit white, highlights
+// rolled off, BT.709 colours), which FINAL then expands like any SDR video.
+static float3 hdrToSdrSignal(float3 v, float transfer) {
+  float3 nits;
+  if (transfer < 1.5) {
+    float3 p = pow(v, float3(1.0 / 78.84375));
+    nits = 10000.0 * pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), float3(1.0 / 0.1593017578125));
+  } else {
+    float3 e = select((exp((v - 0.55991073) / 0.17883277) + 0.28466892) / 12.0, v * v / 3.0, v <= float3(0.5));
+    nits = 1000.0 * e * pow(max(dot(e, float3(0.2627, 0.6780, 0.0593)), 1e-6), 0.2);
+  }
+  float3 x = nits / 100.0;
+  float m = max(x.r, max(x.g, x.b));
+  if (m > 0.5) {   // straight up to half of white, then a shoulder that reaches white at 1000 nits
+    float t = (m - 0.5) * 2.0;
+    const float T = 19.0;
+    x *= min(0.5 + 0.5 * t * (1.0 + t / (T * T)) / (1.0 + t), 1.0) / m;
+  }
+  float3x3 to709 = float3x3(float3(1.660491, -0.124550, -0.018151), float3(-0.587641, 1.132900, -0.100579), float3(-0.072850, -0.008349, 1.118730));
+  float3 c = to709 * x;
+  float l = luma709(c), mn = min(c.r, min(c.g, c.b));
+  if (mn < 0.0) c = l + (c - l) * (l / max(l - mn, 1e-6));   // outside BT.709: less saturated, same hue
+  float mx = max(c.r, max(c.g, c.b));
+  if (mx > 1.0) c /= mx;
+  return pow(max(c, 0.0), float3(1.0 / 2.4));
+}
 
 // Raw R'G'B' signal (gamma domain, 0..1) at integer luma pixel p.
 static float3 yuvAt(texture2d<float> yT, texture2d<float> cT, sampler s, constant YuvU &u, int2 p) {
   int2 q = clamp(p, int2(0), int2(u.size) - 1);
   float y = yT.read(uint2(q)).r;
   float2 c = cT.sample(s, (float2(q) + 0.5) / u.size).rg;
-  if (u.fullRange < 0.5) {
+  if (u.bits > 8.5) {   // 10-bit, in the top bits of 16
+    y *= 65535.0 / 64.0; c *= 65535.0 / 64.0;
+    y = u.fullRange < 0.5 ? (y - 64.0) / 876.0 : y / 1023.0;
+    c = (c - 512.0) / (u.fullRange < 0.5 ? 896.0 : 1023.0);
+  } else if (u.fullRange < 0.5) {
     y = (y - 16.0 / 255.0) * (255.0 / 219.0);
     c = (c - 128.0 / 255.0) * (255.0 / 224.0);
   } else {
@@ -57,7 +89,8 @@ static float3 yuvAt(texture2d<float> yT, texture2d<float> cT, sampler s, constan
   float r = y + 2.0 * (1.0 - u.kr) * c.y;
   float b = y + 2.0 * (1.0 - u.kb) * c.x;
   float g = (y - u.kr * r - u.kb * b) / kg;
-  return clamp(float3(r, g, b), 0.0, 1.0);
+  float3 rgb = clamp(float3(r, g, b), 0.0, 1.0);
+  return u.transfer > 0.5 ? hdrToSdrSignal(rgb, u.transfer) : rgb;
 }
 
 // ---------------------------------------------------------------- CLEAN

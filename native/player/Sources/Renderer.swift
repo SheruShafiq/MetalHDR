@@ -4,7 +4,7 @@ import CoreVideo
 import Metal
 import simd
 
-struct YuvU { var size: SIMD2<Float>; var fullRange: Float; var kr: Float; var kb: Float; var bits: Float; var pad = SIMD2<Float>(0, 0) }
+struct YuvU { var size: SIMD2<Float>; var fullRange: Float; var kr: Float; var kb: Float; var bits: Float; var transfer: Float = 0; var pad: Float = 0 }
 struct CleanU { var deblock: Float; var deband: Float; var debandThr: Float; var debandRadius: Float }
 struct UpU { var srcSize: SIMD2<Float>; var dstSize: SIMD2<Float> }
 struct NnU { var srcSize: SIMD2<Float>; var gain: Float; var pad: Float = 0 }
@@ -87,12 +87,19 @@ final class Renderer {
     static func yuvU(_ pb: CVPixelBuffer) -> YuvU {
         let f = CVPixelBufferGetPixelFormatType(pb)
         let full = f == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || f == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        let ten = f == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || f == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
         let m = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, nil) as? String
+        let tf = CVBufferCopyAttachment(pb, kCVImageBufferTransferFunctionKey, nil) as? String
+        let transfer: Float = tf == (kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String) ? 1 : tf == (kCVImageBufferTransferFunction_ITU_R_2100_HLG as String) ? 2 : 0
+        let size = SIMD2(Float(CVPixelBufferGetWidth(pb)), Float(CVPixelBufferGetHeight(pb)))
+        if m == (kCVImageBufferYCbCrMatrix_ITU_R_2020 as String) || (m == nil && transfer > 0) {
+            return YuvU(size: size, fullRange: full ? 1 : 0, kr: 0.2627, kb: 0.0593, bits: ten ? 10 : 8, transfer: transfer)
+        }
         // BT.601 for SD sources that say so (or say nothing and are SD), else BT.709.
         let is601 = m == (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String) || m == (kCVImageBufferYCbCrMatrix_SMPTE_240M_1995 as String)
             || (m == nil && CVPixelBufferGetHeight(pb) < 720)
-        return YuvU(size: SIMD2(Float(CVPixelBufferGetWidth(pb)), Float(CVPixelBufferGetHeight(pb))), fullRange: full ? 1 : 0,
-                    kr: is601 ? 0.299 : 0.2126, kb: is601 ? 0.114 : 0.0722, bits: 8)
+        return YuvU(size: size, fullRange: full ? 1 : 0,
+                    kr: is601 ? 0.299 : 0.2126, kb: is601 ? 0.114 : 0.0722, bits: ten ? 10 : 8, transfer: transfer)
     }
 
     // Encodes one frame into `target` (whose size is the output size).
@@ -142,9 +149,11 @@ final class Renderer {
         var yu = Renderer.yuvU(input)
         var ou = Renderer.yuvU(frame)
 
-        // 2. CLEAN (at the scaled size when Apple's scaler ran).
+        // 2. CLEAN (at the scaled size when Apple's scaler ran). HDR films are 10-bit and
+        // lightly compressed: no deblock or deband, which would convert 13 pixels for each one.
+        let hdrFilm = yu.transfer > 0
         let clean = tex(&cleanTex, iw, ih, .rgba16Float)
-        var cu = CleanU(deblock: apple ? vsr.appleDeblock : nn != nil ? vsr.nnDeblock : vsr.deblock, deband: s.hdr && s.deband ? 1 : 0,
+        var cu = CleanU(deblock: hdrFilm ? 0 : apple ? vsr.appleDeblock : nn != nil ? vsr.nnDeblock : vsr.deblock, deband: s.hdr && s.deband && !hdrFilm ? 1 : 0,
                         debandThr: 3.0 / 255.0, debandRadius: Float(max(4, 16 * Double(ih) / 1080)))
         // With the network, CLEAN and its input are done first (their own
         // command buffer, waited for), then the network runs, then the rest.

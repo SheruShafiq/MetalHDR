@@ -44,6 +44,13 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
     let displayID: CGDirectDisplayID
     let window: NSWindow
     let metalLayer = CAMetalLayer()
+    // Zero delay (Direct.swift): a layer in the same window that filters what's beneath it. One window on
+    // purpose: switching routes shows one layer and hides the other in a single step. Two windows trading
+    // places were animated by macOS, and the fading one showed its filter as a picture: a white flash.
+    private let directLayer = DirectLook.makeLayer()
+    private let colorLayer = DirectLook.makeColorLayer()   // above it: saturation and the bright-screen limit
+    private var filter: SCContentFilter?
+    private var stopped = false
     private var stream: SCStream?
     private var hdrConfig: SCStreamConfiguration?
     private let queue: DispatchQueue
@@ -74,9 +81,9 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
         window.ignoresMouseEvents = true
         window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         window.isReleasedWhenClosed = false
+        window.animationBehavior = .none   // appears and goes in one step: macOS would zoom and fade it
         window.title = "MetalHDR overlay"
         let v = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
-        v.wantsLayer = true
         metalLayer.device = gpu.device
         metalLayer.pixelFormat = .rgba16Float
         metalLayer.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
@@ -88,7 +95,19 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
         if let n = ProcessInfo.processInfo.environment["METALHDR_DRAWABLES"].flatMap(Int.init) { metalLayer.maximumDrawableCount = n } else { metalLayer.maximumDrawableCount = 2 }
         metalLayer.contentsScale = screen.backingScaleFactor
         metalLayer.frame = v.bounds
-        v.layer = metalLayer
+        if let l = directLayer {
+            let root = CALayer()
+            root.frame = v.bounds
+            l.frame = v.bounds
+            l.isHidden = true
+            root.addSublayer(metalLayer)
+            root.addSublayer(l)
+            if let c = colorLayer { c.frame = v.bounds; c.isHidden = true; root.addSublayer(c) }
+            v.layer = root
+        } else {
+            v.layer = metalLayer
+        }
+        v.wantsLayer = true
         window.contentView = v
         pointBounds = CGDisplayBounds(display.displayID)
     }
@@ -144,16 +163,34 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
         try await s.startCapture()
         stream = s
         hdrConfig = cfg
+        self.filter = filter
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now(), repeating: 0.2, leeway: .milliseconds(20))
+        t.setEventHandler { [weak self] in self?.directTick() }
+        t.resume()
+        directTimer = t
         setStat(["format": fourcc(cfg.pixelFormat), "colorSpace": cfg.colorSpaceName as String])
     }
 
     func stop() async {
-        if let s = stream { try? await s.stopCapture() }
-        stream = nil
-        await MainActor.run { self.window.orderOut(nil) }
+        let s: SCStream? = queue.sync {
+            stopped = true
+            directTimer?.cancel(); directTimer = nil
+            if form == .boost { Backlight.shared.end() }
+            form = .filter
+            direct = false; fillSince = 0; heldPID = 0
+            let s = stream; stream = nil
+            return s
+        }
+        if let s { try? await s.stopCapture() }
+        await MainActor.run {
+            self.window.orderOut(nil)
+            self.showLayers(direct: false)
+        }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
+        guard stream === self.stream else { return }   // one we stopped ourselves (zero delay pauses the capture)
         Log.write("display \(displayID): capture stopped: \(error.localizedDescription)")
         setStat(["error": error.localizedDescription])
         DispatchQueue.main.async { NotificationCenter.default.post(name: Engine.streamFailed, object: self) }
@@ -165,7 +202,7 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
         guard type == .screen, sb.isValid,
               let att = (CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first,
               let raw = att[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete,
-              let pb = CMSampleBufferGetImageBuffer(sb) else { return }
+              let pb = CMSampleBufferGetImageBuffer(sb), !direct else { return }
         frames += 1
         // When the frame was on screen (mach time), to measure the delay we add.
         if let t = att[.displayTime] as? UInt64 { shownAt[ObjectIdentifier(pb)] = Self.seconds(t) }
@@ -175,7 +212,7 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
 
     // Redraw with the last frame (settings / window changes without new pixels).
     private var lastPB: CVPixelBuffer?
-    func refresh() { queue.async { if let pb = self.lastPB { self.render(pb) } } }
+    func refresh() { queue.async { self.directTick(); if !self.direct, let pb = self.lastPB { self.render(pb) } } }
 
     private let pipeline = ScreenPipeline()
 
@@ -312,15 +349,245 @@ final class DisplaySession: NSObject, SCStreamOutput, SCStreamDelegate {
         return (baseLevel, 0)
     }
 
+    // Whether a visible window of this app covers the whole display.
+    static func fills(_ list: [[String: Any]], pid: pid_t, display: CGRect) -> Bool {
+        list.contains { info in
+            guard info[kCGWindowOwnerPID as String] as? pid_t == pid, let layer = info[kCGWindowLayer as String] as? Int, layer >= 0,
+                  (info[kCGWindowAlpha as String] as? Double ?? 1) > 0.01,
+                  let bd = info[kCGWindowBounds as String] as? NSDictionary, let r = CGRect(dictionaryRepresentation: bd) else { return false }
+            let x = r.intersection(display)
+            return !x.isNull && x.width >= display.width - 1 && x.height >= display.height - 1
+        }
+    }
+
+    private func wantedLevel(_ list: [[String: Any]], _ d: StoreData) -> (level: Int, pid: pid_t) {
+        DisplaySession.overlayLevel(list, display: pointBounds, apps: [Engine.shared.frontPID, raisedFor]) { pid in
+            let b = bundle(pid)
+            return pid != getpid() && !systemBundles.contains(b) && Store.shared.isEnabled(b, data: d)
+        }
+    }
+
+    // ---------------------------------------------------------------- zero delay (Direct.swift)
+    // While the app in front has HDR and "Zero delay" on and a window that fills this display, the look runs
+    // as a filter in the compositor instead: the capture is paused (not a frame is copied or
+    // processed, and macOS's recording indicator goes out) and our Metal layer is hidden.
+    // Checked five times a second, and at once when another app comes to the front.
+    private var direct = false, directLook = Look.off   // direct: the capture is paused, form says for what
+    // What takes the capture route's place:
+    //   filter   zero delay: the look as a compositor filter (Direct.swift)
+    //   boost    nothing drawn, the backlight limit raised (Backlight.swift)
+    //   aside    nothing drawn, nothing done: HDR is off for the app, or it makes HDR itself. Even an
+    //            empty overlay above a full-screen game costs it frames, so ours is hidden.
+    //   waiting  nothing drawn: a zero delay or boost app is in front, but its window doesn't fill the
+    //            screen, or hasn't for long enough. Such an app never gets the capture route and its delay.
+    enum Form: Equatable { case filter, boost, aside, waiting }
+    static func form(enabled: Bool, boost: Bool, direct: Bool) -> Form? {
+        !enabled ? .aside : boost ? .boost : direct ? .filter : nil
+    }
+    // The route for the app in front: chosen is form(...), still how long its window has filled the
+    // screen without a break (nil = it doesn't). nil = the capture route.
+    static func route(_ chosen: Form?, still: Double?, wait: Double) -> Form? {
+        guard let chosen else { return nil }
+        if let still, still >= wait { return chosen }
+        return chosen == .aside ? nil : .waiting   // other apps' windows can have HDR beside an app without it
+    }
+    private var form = Form.filter
+    private var fillSince = 0.0, fillPID: pid_t = 0   // since when which app has filled the screen (0 = none does)
+    private var directOnAt = 0.0
+    private var directWait = DisplaySession.directSettle
+    private var directTimer: DispatchSourceTimer?
+    private var heldPID: pid_t = 0   // the game zero delay or boost is on for
+    // A game changes its window when it starts, plays its intro or switches modes. Zero delay comes on once the
+    // window has held still this long, and waits longer after it had to leave soon after coming on, so the
+    // picture doesn't flicker with every change. It always leaves at once: over a desktop the filter is wrong.
+    static let directSettle = 0.6, directSettleAfterLeaving = 2.0, directShortStay = 10.0
+    static func directSettle(afterStay stay: Double) -> Double { stay < directShortStay ? directSettleAfterLeaving : directSettle }
+    // Parts of macOS that take the front for a moment (a system alert, Spotlight, Control Center) while the
+    // game still fills the screen: it stays the app that counts. Not the lock screen.
+    static func passesOver(_ bundle: String) -> Bool {
+        bundle != "com.apple.loginwindow" && (systemBundles.contains(bundle) || bundle == "com.apple.UserNotificationCenter")
+    }
+
+    private func directTick() {
+        guard !stopped else { return }
+        let d = Store.shared.data, now = CACurrentMediaTime()
+        var chosen: Form? = nil, still: Double? = nil, look = Look.off, why = "MetalHDR is off", wait = directWait
+        var front = Engine.shared.frontPID, b = bundle(front)
+        let canBoost = CGDisplayIsBuiltin(displayID) != 0 && Backlight.shared.available
+        var fills = false
+        if d.master, !showMask {
+            let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+            if direct, heldPID != 0, front != heldPID, Self.passesOver(b), Self.fills(list, pid: heldPID, display: pointBounds) {
+                front = heldPID; b = bundle(front)
+            }
+            if front == getpid() { why = "MetalHDR came to the front" }
+            else if systemBundles.contains(b) { why = "\(b) came to the front" }
+            else {
+                chosen = Self.form(enabled: Store.shared.isEnabled(b, data: d), boost: Store.shared.isBoost(b, data: d) && canBoost,
+                                   direct: Store.shared.isDirect(b, data: d) && directLayer != nil)
+                fills = Self.fills(list, pid: front, display: pointBounds)
+                look = profile(Store.shared.settings(b, data: d))
+                why = chosen == nil || front != heldPID ? "\(b) came to the front" : "\(b) no longer fills the screen (\(Self.largest(list, pid: front)))"
+                if direct, chosen != nil {   // stay above the game (buildMask does this while capturing)
+                    let lv = wantedLevel(list, d)
+                    raisedFor = lv.pid
+                    if lv.level != level {
+                        level = lv.level
+                        Log.write("display \(displayID): overlay at window level \(lv.level)" + (lv.pid != 0 ? ", above \(bundle(lv.pid))" : ""))
+                        DispatchQueue.main.async { [window] in window.level = NSWindow.Level(rawValue: lv.level) }
+                    }
+                }
+            }
+        }
+#if METALHDR_DEBUG
+        if d.master, directLayer != nil, CACurrentMediaTime() < Probe.forceDirectUntil { fills = true; look = profile(Probe.forceSettings); wait = 0.4; chosen = Probe.forceBoost && canBoost ? .boost : .filter }
+        else if direct, Probe.forceDirectUntil > 0, !fills { why = "the test ended" }
+#endif
+        if !fills { fillSince = 0; fillPID = 0 }
+        else {
+            if fillSince == 0 || fillPID != front { fillSince = now; fillPID = front }
+            still = now - fillSince
+        }
+        let to = Self.route(chosen, still: still, wait: wait)
+        if to != (direct ? form : nil) {
+            if direct, form == .filter || form == .boost { directWait = Self.directSettle(afterStay: now - directOnAt) }
+            if to == .filter || to == .boost { directOnAt = now }
+            setRoute(to, look, why)
+        } else if direct, form == .filter, look != directLook {
+            directLook = look
+            DispatchQueue.main.async { [self] in
+                DirectLook.apply(look, to: directLayer)
+                DirectLook.applyColor(look, to: colorLayer)
+                colorLayer?.isHidden = !(direct && form == .filter && DirectLook.needsColor(look))
+            }
+        }
+        heldPID = to == nil ? 0 : front
+    }
+
+    // The biggest visible window of an app, for the log: tells why zero delay left.
+    static func largest(_ list: [[String: Any]], pid: pid_t) -> String {
+        var best = CGRect.zero, layer = 0
+        for info in list where info[kCGWindowOwnerPID as String] as? pid_t == pid {
+            guard let bd = info[kCGWindowBounds as String] as? NSDictionary, let r = CGRect(dictionaryRepresentation: bd), r.width * r.height > best.width * best.height else { continue }
+            best = r; layer = info[kCGWindowLayer as String] as? Int ?? 0
+        }
+        return best.isEmpty ? "no window on screen" : "largest window \(Int(best.width))x\(Int(best.height)) at level \(layer)"
+    }
+
+#if METALHDR_DEBUG
+    // Debug: what the zero-delay layer shows while a test runs (Probe.swift).
+    enum DebugShow { case normal, none, test([[String: Any]]) }
+    var isDirect: Bool { queue.sync { direct } }
+    private var debugLayers: [CALayer] = []
+    @MainActor func debugShow(_ what: DebugShow) {
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        debugLayers.forEach { $0.removeFromSuperlayer() }; debugLayers = []
+        switch what {
+        case .normal: directLayer?.isHidden = !isDirect || form != .filter; colorLayer?.isHidden = !(isDirect && form == .filter && DirectLook.needsColor(directLook))
+        case .none: directLayer?.isHidden = true; colorLayer?.isHidden = true
+        case .test(let specs):
+            directLayer?.isHidden = true; colorLayer?.isHidden = true
+            var notes: [String] = []
+            for spec in specs {
+                let l = Probe.makeLayer(spec, &notes)
+                l.frame = window.contentView?.bounds ?? .zero
+                if let f = spec["frame"] as? [Double], f.count == 4 { l.frame = CGRect(x: f[0], y: f[1], width: f[2], height: f[3]) }
+                window.contentView?.layer?.addSublayer(l)
+                debugLayers.append(l)
+            }
+        }
+        CATransaction.commit(); CATransaction.flush()
+    }
+#endif
+
+    // One step, no animation: the two layers never show together (the filter over our own HDR picture
+    // would boost it twice) and neither is ever seen half-way.
+    @MainActor private func showLayers(direct on: Bool, filter: Bool = true) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        metalLayer.isHidden = on && (directLayer != nil || !filter)
+        directLayer?.isHidden = !(on && filter)
+        colorLayer?.isHidden = !(on && filter && DirectLook.needsColor(directLook))
+        CATransaction.commit()
+        CATransaction.flush()
+    }
+
+    // An empty frame in the Metal layer, so no old picture shows when it is next seen.
+    private func presentEmpty() {
+        guard let drawable = metalLayer.nextDrawable(), let cmd = gpu.queue.makeCommandBuffer() else { return }
+        let rp = MTLRenderPassDescriptor()
+        rp.colorAttachments[0].texture = drawable.texture
+        rp.colorAttachments[0].loadAction = .clear
+        rp.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        rp.colorAttachments[0].storeAction = .store
+        cmd.makeRenderCommandEncoder(descriptor: rp)?.endEncoding()
+        cmd.present(drawable); cmd.commit()
+        shownEmpty = true
+    }
+
+    // Switches between the capture route (nil) and what takes its place. Between two of those the capture stays paused.
+    private func setRoute(_ to: Form?, _ look: Look, _ why: String) {
+        let from: Form? = direct ? form : nil
+        if from == .boost { Backlight.shared.end() }
+        let names: [Form: String] = [.filter: "zero delay", .boost: "backlight boost", .aside: "standing aside", .waiting: "waiting"]
+        let left = from == nil || from == .waiting ? "" : "\(names[from!]!) off: \(why)"
+        switch to {
+        case nil: Log.write("display \(displayID): " + (left.isEmpty ? "waiting off: \(why)" : left))
+        case .waiting: Log.write("display \(displayID): " + (left.isEmpty ? "" : left + "; ") + "waiting for the game to fill the screen (nothing drawn, capture paused)")
+        case let f?:
+            if !left.isEmpty { Log.write("display \(displayID): \(names[from!]!) off: the mode was changed") }
+            Log.write("display \(displayID): \(names[f]!) on (" + (f == .filter ? "compositor filter" : "nothing drawn") + ", capture paused)")
+        }
+        direct = to != nil; directLook = look; form = to ?? .filter
+        setStat(["direct": direct, "boost": to == .boost, "aside": to == .aside, "waiting": to == .waiting])
+        if let to {
+            if let s = stream {
+                stream = nil
+                s.stopCapture { e in if let e { Log.write("pausing the capture: \(e.localizedDescription)") } }
+            }
+            pending = nil; lastPB = nil
+            gameMode = false; solid = false; gameSince = CACurrentMediaTime()
+            if from == nil { presentEmpty() }
+            DispatchQueue.main.async { [self] in
+                window.isOpaque = false; metalLayer.isOpaque = false
+                if to == .filter {
+                    DirectLook.apply(look, to: directLayer)
+                    DirectLook.applyColor(look, to: colorLayer)
+                }
+                showLayers(direct: true, filter: to == .filter)
+                if to == .boost { Backlight.shared.begin() }
+                NotificationCenter.default.post(name: Engine.stateChanged, object: nil)
+            }
+        } else {
+            presentEmpty()
+            DispatchQueue.main.async { [self] in
+                showLayers(direct: false)
+                NotificationCenter.default.post(name: Engine.stateChanged, object: nil)
+            }
+            if stream == nil, let filter, let cfg = hdrConfig {
+                let s = SCStream(filter: filter, configuration: cfg, delegate: self)
+                do {
+                    try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+                    stream = s
+                    s.startCapture { [weak self] e in
+                        guard let self, let e else { return }
+                        Log.write("display \(self.displayID): capture didn't come back: \(e.localizedDescription)")
+                        DispatchQueue.main.async { NotificationCenter.default.post(name: Engine.streamFailed, object: self) }
+                    }
+                } catch {
+                    Log.write("display \(displayID): capture didn't come back: \(error.localizedDescription)")
+                    DispatchQueue.main.async { NotificationCenter.default.post(name: Engine.streamFailed, object: self) }
+                }
+            }
+        }
+    }
+
     private func buildMask(w: Int, h: Int) -> ([MaskRect], [ScrProfile], Int) {
         let d = Store.shared.data
         var profiles = [Look.off]
         guard d.master else { return ([], profiles, 0) }
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return ([], profiles, 0) }
-        let want = DisplaySession.overlayLevel(list, display: pointBounds, apps: [Engine.shared.frontPID, raisedFor]) { pid in
-            let b = bundle(pid)
-            return pid != getpid() && !systemBundles.contains(b) && Store.shared.isEnabled(b, data: d)
-        }
+        let want = wantedLevel(list, d)
         raisedFor = want.pid
         // Game mode: the front-most window under the overlay (ours, the menu bar and see-through
         // ones aside) fills the display and belongs to the app in front, which has HDR on.

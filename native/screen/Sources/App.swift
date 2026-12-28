@@ -21,6 +21,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var welcome: WelcomeWindow?
     private var frontApp: NSRunningApplication?
 
+    private var termSource: DispatchSourceSignal?
+    func applicationWillTerminate(_ n: Notification) { Backlight.shared.end() }
+
     func applicationDidFinishLaunching(_ n: Notification) {
         Log.fileName = "metalhdr.log"
         // Two copies would each process the other's overlay.
@@ -46,8 +49,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let a = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication, a.processIdentifier != getpid() { self?.frontApp = a }
         }
         frontApp = NSWorkspace.shared.frontmostApplication
-        NotificationCenter.default.addObserver(forName: Engine.stateChanged, object: nil, queue: .main) { [weak self] _ in self?.updateIcon() }
+        NotificationCenter.default.addObserver(forName: Engine.stateChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.updateIcon()
+        }
         NotificationCenter.default.addObserver(forName: Store.changed, object: nil, queue: .main) { [weak self] _ in self?.updateIcon() }
+        // Backlight boost: if the last run ended without putting the limit back, do it now; and put it back on the way out.
+        Backlight.shared.recover()
+        signal(SIGTERM, SIG_IGN)
+        let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        term.setEventHandler { Backlight.shared.end(); exit(0) }
+        term.resume()
+        termSource = term
         Control.serve()
         Engine.shared.setup()
         HotKey.register { [weak self] in self?.togglePanel() }
@@ -86,8 +98,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let fps = ds.compactMap { $0["fps"] as? Double }.max() ?? 0
             let ms = ds.compactMap { $0["gpuMs"] as? Double }.max() ?? 0
             let delay = ds.compactMap { $0["delayMs"] as? Double }.max() ?? 0
-            _ = add(String(format: "Running · %.0f fps · GPU %.1f ms · delay %.0f ms", fps, ms, delay), nil)
-            if ds.contains(where: { $0["gameMode"] as? Bool == true }) {
+            if ds.contains(where: { $0["boost"] as? Bool == true }) {
+                let st = Backlight.shared.state
+                let z = add("Running · backlight boost · " + (st == "waiting" ? "waiting for HDR to leave the screen" : st == "refused" ? "macOS didn't take it" : st), nil)
+                z.toolTip = "The app in front fills the screen: nothing is drawn over it, and the backlight limit is raised instead. macOS keeps the limit up for about 15 seconds after HDR was last on screen; the boost comes once it lets go."
+            } else if ds.contains(where: { $0["aside"] as? Bool == true }) {
+                let z = add("Standing aside (HDR is off for this app)", nil)
+                z.toolTip = "The app in front fills the screen and has HDR off here, so MetalHDR draws nothing and captures nothing: the app runs as if MetalHDR weren't there."
+            } else if ds.contains(where: { $0["waiting"] as? Bool == true }) {
+                let z = add("Waiting for the game to fill the screen", nil)
+                z.toolTip = "The app in front uses Zero Delay or Backlight Boost, which need it to fill the screen. Until it does, MetalHDR draws nothing and captures nothing, so it adds no delay."
+            } else if ds.contains(where: { $0["direct"] as? Bool == true }) {
+                let z = add("Running · zero delay (no screen capture)", nil)
+                z.toolTip = "The app in front fills the screen: HDR is applied by the macOS compositor itself, in the same pass that draws the screen."
+            } else {
+                _ = add(String(format: "Running · %.0f fps · GPU %.1f ms · delay %.0f ms", fps, ms, delay), nil)
+            }
+            if ds.contains(where: { $0["gameMode"] as? Bool == true && $0["direct"] as? Bool != true }) {
                 let g = add("Game mode: on (a game fills the screen)", nil)
                 g.toolTip = "Lighter capture and a solid overlay while one app with HDR on fills the screen. Switches itself on and off."
             }
@@ -117,6 +144,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         _ = add("Settings…", #selector(showSettings), key: ",")
         let p = add("Settings Over Games", #selector(togglePanel), panel?.window.isVisible ?? false, key: "h")
         p.keyEquivalentModifierMask = [.control, .option]
+        if DirectLook.available {
+            // Per app: it suits games, not apps that may show HDR video of their own (browsers).
+            let z = NSMenuItem(title: "Zero Delay (Experimental)", action: nil, keyEquivalent: "")
+            z.toolTip = "For games. While a chosen app fills the screen, macOS's compositor applies the HDR look itself: no screen capture and none of its delay, at a cost of about a tenth of the game's frame rate. A simpler picture: no deband or Specular pop."
+            let zs = NSMenu()
+            for a in running {
+                guard let b = a.metalHDRKey else { continue }
+                let i = NSMenuItem(title: a.localizedName ?? b, action: #selector(toggleDirect(_:)), keyEquivalent: "")
+                i.target = self; i.state = Store.shared.isDirect(b) ? .on : .off; i.representedObject = a
+                i.image = a.icon.map { ic in let c = ic.copy() as! NSImage; c.size = NSSize(width: 16, height: 16); return c }
+                zs.addItem(i)
+            }
+            z.submenu = zs
+            m.addItem(z)
+        }
+        if Backlight.shared.available {
+            let z = NSMenuItem(title: "Backlight Boost (Experimental)", action: nil, keyEquivalent: "")
+            z.toolTip = "For games, on the built-in display. While a chosen app fills the screen, nothing is drawn over it and the backlight limit is raised instead (white goes from 600 to as much as 1000 nits). No cost to the game at all, but no HDR look either: the whole picture gets brighter, black stays black. It starts about 15 seconds after HDR was last on screen."
+            let zs = NSMenu()
+            for a in running {
+                guard let b = a.metalHDRKey else { continue }
+                let i = NSMenuItem(title: a.localizedName ?? b, action: #selector(toggleBoost(_:)), keyEquivalent: "")
+                i.target = self; i.state = Store.shared.isBoost(b) ? .on : .off; i.representedObject = a
+                i.image = a.icon.map { ic in let c = ic.copy() as! NSImage; c.size = NSSize(width: 16, height: 16); return c }
+                zs.addItem(i)
+            }
+            z.submenu = zs
+            m.addItem(z)
+        }
         _ = add("Show Where HDR Applies", #selector(toggleMask), Engine.shared.showMask)
         _ = add("Open at Login", #selector(toggleLogin), SMAppService.mainApp.status == .enabled)
         m.addItem(.separator())
@@ -127,6 +183,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleMaster() { Store.shared.data.master.toggle() }
     @objc private func toggleDefault() { Store.shared.data.defaultEnabled.toggle() }
     @objc private func toggleMask() { Engine.shared.showMask.toggle() }
+    @objc private func toggleDirect(_ i: NSMenuItem) {
+        guard let a = i.representedObject as? NSRunningApplication, let b = a.metalHDRKey else { return }
+        Store.shared.setDirect(b, !Store.shared.isDirect(b), name: a.localizedName)
+    }
+    @objc private func toggleBoost(_ i: NSMenuItem) {
+        guard let a = i.representedObject as? NSRunningApplication, let b = a.metalHDRKey else { return }
+        Store.shared.setBoost(b, !Store.shared.isBoost(b), name: a.localizedName)
+    }
     @objc private func toggleApp(_ i: NSMenuItem) {
         guard let a = i.representedObject as? NSRunningApplication, let b = a.metalHDRKey else { return }
         Store.shared.setEnabled(b, !Store.shared.isEnabled(b), name: a.localizedName)
