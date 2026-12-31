@@ -78,9 +78,11 @@ final class PlaybackEngine {
         var url = URL(fileURLWithPath: path)
         var asset = AVURLAsset(url: url)
         let playable = (try? await asset.load(.isPlayable)) ?? false
-        let hasVideo = !((try? await asset.loadTracks(withMediaType: .video)) ?? []).isEmpty
-        if !playable || !hasVideo {
-            guard Media.ffmpeg != nil else { throw PlayerError("macOS can't play this file, and ffmpeg isn't installed to convert it (brew install ffmpeg).") }
+        let video = try? await asset.loadTracks(withMediaType: .video).first
+        // Some files call Dolby Vision profile 5 plain HEVC: macOS opens them, with the wrong colours.
+        let mislabelled = ((try? await video?.load(.formatDescriptions)) ?? []).contains(where: PlaybackEngine.mislabelledDolbyVision)
+        if !playable || video == nil || mislabelled {
+            guard Media.ffmpeg != nil else { throw PlayerError("macOS can't play this file as it is, and ffmpeg isn't installed to convert it (brew install ffmpeg).") }
             url = try await Prepare.run(path) { [weak self] p in self?.onStatus?(p) }
             asset = AVURLAsset(url: url)
         }
@@ -203,6 +205,10 @@ final class PlaybackEngine {
             if let d = (atoms?[k] as? Data) ?? (atoms?[k] as? [Data])?.first, d.count > 2 { return d[d.startIndex + 2] >> 1 == 5 }
         }
         return ["dvh1", "dvhe"].contains { sub == fourCC($0) }
+    }
+    static func mislabelledDolbyVision(_ fd: CMFormatDescription) -> Bool {
+        let sub = CMFormatDescriptionGetMediaSubType(fd)
+        return needsDolbyVision(fd) && ["hvc1", "hev1"].contains { sub == fourCC($0) }
     }
 
     // Takes the frame due at `hostTime` if there's a new one.

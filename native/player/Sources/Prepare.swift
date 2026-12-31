@@ -37,17 +37,20 @@ enum Prepare {
 
     static func runSync(_ path: String, progress: @escaping (String) -> Void) throws -> URL {
         let key = try key(path)
-        let out = cacheDir.appendingPathComponent("\(key).mp4")
+        let info = try Media.probe(path)
+        let videos = info["video"] as? [[String: Any]] ?? []
+        guard let v = videos.first(where: { ($0["index"] as? Int) == (info["defaultVideo"] as? Int) }) ?? videos.first else { throw PlayerError("No video track.") }
+        // Dolby Vision profile 5 has its own colours: labelled as plain HEVC, macOS shows them purple and green.
+        // (Copies made before this was handled are labelled that way, so these have a name of their own.)
+        let dolby5 = v["codec"] as? String == "hevc" && v["dolbyVision"] as? Int == 5
+        let out = cacheDir.appendingPathComponent(dolby5 ? "\(key)-dv5.mp4" : "\(key).mp4")
         if FileManager.default.fileExists(atPath: out.path) {
             try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: out.path)
             return out
         }
-        let info = try Media.probe(path)
         guard let ffmpeg = Media.ffmpeg else { throw PlayerError("ffmpeg not found") }
         let duration = info["duration"] as? Double ?? 0
-        let videos = info["video"] as? [[String: Any]] ?? []
         let audios = info["audio"] as? [[String: Any]] ?? []
-        guard let v = videos.first(where: { ($0["index"] as? Int) == (info["defaultVideo"] as? Int) }) ?? videos.first else { throw PlayerError("No video track.") }
 
         var args = ["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", path, "-map", "0:\(v["index"] as? Int ?? 0)"]
         for a in audios { args += ["-map", "0:\(a["index"] as? Int ?? 0)"] }
@@ -56,6 +59,7 @@ enum Prepare {
         var converting = false
         switch vcodec {
         case "h264" where bits == 8: args += ["-c:v", "copy"]
+        case "hevc" where dolby5: args += ["-c:v", "copy", "-tag:v", "dvh1", "-strict", "unofficial"]   // "unofficial" lets ffmpeg write the Dolby Vision header
         case "hevc": args += ["-c:v", "copy", "-tag:v", "hvc1"]
         case "av1": args += ["-c:v", "copy"]
         default:

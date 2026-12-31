@@ -1,12 +1,15 @@
 import AVFoundation
+import CoreImage
 import Foundation
 import Metal
+import QuartzCore
 
 // Headless playback check (no window, muted):
-//   --play-test <file> [--seconds 2] [--size WxH] [--settings '<json>']
+//   --play-test <file> [--seconds 2] [--size WxH] [--settings '<json>'] [--layer-png <out.png>]
 // Opens the file the way the player does (converting it if needed), plays it
 // muted, pulls frames at 120 Hz like the display link and renders each new one
 // offscreen; then seeks to the middle and checks frames keep coming.
+// --layer-png draws the AVPlayerLayer offscreen too (HDR films in their own HDR), and reports its mean colour.
 enum PlayTest {
     static func run(_ a: [String]) -> Int32 {
         func arg(_ k: String) -> String? { a.firstIndex(of: k).flatMap { $0 + 1 < a.count ? a[$0 + 1] : nil } }
@@ -77,6 +80,8 @@ enum PlayTest {
             if case .picture(let p) = c.body { d["objects"] = p.objects.map { o in [o.x, o.y, o.w, o.h] }; d["decodes"] = p.objects.allSatisfy { PGS.image($0, p.palette) != nil } }
             return d
         }
+        var layerMean: [Double] = []
+        if let o = arg("--layer-png") { layerMean = layerPicture(engine.player, engine.naturalSize, URL(fileURLWithPath: o)) }
         // Switching the picture while paused: the renderer must get a frame, and give the film back.
         var switched: [Bool] = []
         if engine.hdrSource != nil, engine.canProcess {
@@ -96,9 +101,42 @@ enum PlayTest {
             "seekTo": mid, "framesAfterSeek": n2, "ptsAfterSeek": pts2,
             "upscaler": st.upscaler, "level": st.level, "source": [st.source.0, st.source.1], "audioTracks": engine.audioTracks.map(\.label), "audio": engine.currentAudio ?? -1,
             "subtitles": engine.subtitles.map { ["id": $0.id, "label": $0.label, "usable": $0.usable] as [String: Any] }, "subtitle": engine.subtitle?.id ?? "off", "cueCount": engine.cues.count, "cues": Array(cues),
-            "chapters": engine.chapters.map(\.title), "switched": switched,
+            "chapters": engine.chapters.map(\.title), "switched": switched, "canProcess": engine.canProcess, "layerMean": layerMean,
             "status_ok": engine.player.currentItem?.status == .readyToPlay,
         ]))
         return 0
+    }
+
+    // What macOS shows of the film, drawn offscreen while it plays. Returns the mean linear sRGB colour.
+    private static func layerPicture(_ player: AVPlayer, _ size: CGSize, _ url: URL) -> [Double] {
+        let w = 640, h = max(1, Int(640 * size.height / max(1, size.width)))
+        let space = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
+        guard let dev = MTLCreateSystemDefaultDevice(), let queue = dev.makeCommandQueue() else { return [] }
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
+        d.usage = [.renderTarget, .shaderRead]; d.storageMode = .shared
+        guard let tex = dev.makeTexture(descriptor: d) else { return [] }
+        let r = CARenderer(mtlTexture: tex, options: [kCARendererColorSpace: space, kCARendererMetalCommandQueue: queue])
+        let root = CALayer(), film = AVPlayerLayer(player: player)
+        root.frame = CGRect(x: 0, y: 0, width: w, height: h); film.frame = root.frame
+        root.addSublayer(film)
+        r.layer = root; r.bounds = root.frame
+        CATransaction.flush()
+        player.play()
+        var ready = 0
+        let end = Date().addingTimeInterval(5)
+        while Date() < end, ready < 15 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+            r.beginFrame(atTime: CACurrentMediaTime(), timeStamp: nil); r.addUpdate(r.bounds); r.render(); r.endFrame()
+            if film.isReadyForDisplay { ready += 1 }
+        }
+        player.pause()
+        guard ready > 0 else { return [] }
+        if let cmd = queue.makeCommandBuffer() { cmd.commit(); cmd.waitUntilCompleted() }   // the last frame is finished
+        var px = [Float16](repeating: 0, count: w * h * 4)
+        tex.getBytes(&px, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+        if let im = CIImage(mtlTexture: tex, options: [.colorSpace: space]) {
+            try? CIContext().writePNGRepresentation(of: im, to: url, format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+        }
+        return (0..<3).map { c in stride(from: c, to: px.count, by: 4).reduce(0.0) { $0 + Double(px[$1]) } / Double(w * h) }
     }
 }

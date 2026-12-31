@@ -122,6 +122,21 @@ for (const [f, want] of plays) {
     && (!want.audio || r.audioTracks.length === want.audio);
   check(ok, `${f}: ${want.hdr && !want.settings ? `the video's own HDR (${r.hdrSource}), clock ${r.lastPts?.toFixed(2)} s` : `${r.frames} frames, ${r.framesAfterSeek} after seek to ${r.seekTo.toFixed(1)} s`}${want.settings ? ` as ${want.settings.hdrVideo}` : ''}${r.prepared ? ', converted' : ''}, audio ${JSON.stringify(r.audioTracks)}, open ${r.openMs} ms`);
 }
+// Dolby Vision profile 5, under each label it comes with. ffmpeg can't make such a video, so this needs a real one:
+//   METALHDR_TEST_DV5=<film> [METALHDR_TEST_DV5_AT=<seconds, a well-lit scene>]
+// Read as plain HEVC the picture turns purple: more blue than green. (Choose a scene that isn't blue itself.)
+const dv5 = process.env.METALHDR_TEST_DV5;
+if (!dv5) console.log('SKIP  Dolby Vision profile 5 (set METALHDR_TEST_DV5 to a film)');
+else {
+  for (const [name, ...tag] of [['dv5-hev1.mp4', '-tag:v', 'hev1'], ['dv5-hvc1.mp4', '-tag:v', 'hvc1'], ['dv5-dvh1.mp4', '-tag:v', 'dvh1'], ['dv5.mkv']]) {
+    const p = path.join(out, name);
+    execFileSync('ffmpeg', ['-nostdin', '-loglevel', 'error', '-y', '-ss', process.env.METALHDR_TEST_DV5_AT || '600', '-i', dv5, '-t', '8', '-map', '0:v:0', '-c', 'copy', '-strict', 'unofficial', ...tag, p]);
+    const r = run(['--play-test', p, '--seconds', '1', '--layer-png', p + '.png']);
+    const [red, green, blue] = r.layerMean;
+    check(r.ok && r.status_ok && r.hdrSource === 'Dolby Vision' && !r.canProcess && r.prepared === (name !== 'dv5-dvh1.mp4') && blue < green,
+      `${name}: ${r.hdrSource}${r.prepared ? ', converted' : ''}, mean colour ${[red, green, blue].map((x) => x?.toFixed(4)).join(' ')}`);
+  }
+}
 
 }
 

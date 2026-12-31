@@ -176,7 +176,7 @@ final class SeekPreview: NSView {
         generator?.requestedTimeToleranceAfter = CMTime(seconds: 1.5, preferredTimescale: 600)
         picture.image = nil; wanted = nil; busy = false
         ratio?.isActive = false
-        ratio = picture.heightAnchor.constraint(equalToConstant: min(220, (200 * size.height / max(1, size.width)).rounded()))
+        ratio = picture.heightAnchor.constraint(equalToConstant: a == nil ? 0 : min(220, (200 * size.height / max(1, size.width)).rounded()))
         ratio?.isActive = true
     }
     func show(_ t: Double, chapter: String?) {

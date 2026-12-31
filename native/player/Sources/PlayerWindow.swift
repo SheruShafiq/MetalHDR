@@ -526,7 +526,8 @@ final class PlayerView: NSView {
 
     func mediaChanged() {
         showMessage("")
-        preview.setAsset(engine.player.currentItem?.asset, size: engine.naturalSize)
+        // macOS's still pictures of Dolby Vision profile 5 have the wrong colours: only show the time.
+        preview.setAsset(engine.canProcess ? engine.player.currentItem?.asset : nil, size: engine.naturalSize)
         needsLayout = true
         tracksChanged()
         poke()
